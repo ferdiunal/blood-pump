@@ -1,7 +1,7 @@
 namespace bullmq
 
 priv fn test_worker(queue: Queue, options: WorkerOptions = WorkerOptions {}) -> Worker needs { std.sys.Env, std.sys.Random, Redis } fails { Error } {
-    Worker.open(queue.name, WorkerOptions { connection: test_connection(), ..options.clone() })?
+    Worker.open(queue.name, WorkerOptions { connection: test_connection(), prefix: TEST_PREFIX, ..options.clone() })?
 }
 
 /// Runs `processor` until `count` attempts have ended, and returns the events
@@ -455,8 +455,7 @@ test "workers show up on the queue and survive a lost connection" {
             while !(worker.next_event() is .Some(.Drained)) {}
             let workers = (try queue.workers()).unwrap_or([])
             assert workers.len() == 1 && workers[0].name == "alpha"
-            let id = workers[0].fields.lookup_str("id").unwrap_or("").clone()
-            assert (try Redis.run(queue.connection, "", command("CLIENT KILL ID $id"))).is_ok()
+            assert (try kill_clients(queue, queue.keys.client_name(":w:alpha"))).is_ok()
             while !(worker.next_event() is .Some(.Error(_))) {}
             assert (try queue.add("a", 0u64)).is_ok()
             while !(worker.next_event() is .Some(.Completed { .. })) {}

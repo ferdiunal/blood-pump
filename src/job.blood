@@ -46,6 +46,7 @@ priv fn json_or_null(text: str) -> std.json.Value {
 
 /// Return values are JSON, except when another client stored plain text.
 priv fn json_or_text(text: str) -> std.json.Value {
+    if text.is_empty() { return .Null }
     (try std.json.Value.parse(text)).ok() ?? json_str(text)
 }
 

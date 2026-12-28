@@ -1,7 +1,7 @@
 namespace bullmq
 
 priv fn test_flows(options: FlowProducerOptions = FlowProducerOptions {}) -> FlowProducer needs { std.sys.Env, Redis } fails { Error } {
-    FlowProducer.open(FlowProducerOptions { connection: test_connection(), ..options.clone() })?
+    FlowProducer.open(FlowProducerOptions { connection: test_connection(), prefix: TEST_PREFIX, ..options.clone() })?
 }
 
 priv fn failure_of(flows: FlowProducer, flow: FlowJob) -> str needs { Redis, std.sys.Clock, std.sys.Random } {

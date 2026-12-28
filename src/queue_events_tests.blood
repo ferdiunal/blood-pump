@@ -1,7 +1,7 @@
 namespace bullmq
 
 priv fn test_events(queue: Queue, options: QueueEventsOptions = QueueEventsOptions {}) -> QueueEvents needs { std.sys.Env, Redis } fails { Error } {
-    QueueEvents.open(queue.name, QueueEventsOptions { connection: test_connection(), ..options.clone() })?
+    QueueEvents.open(queue.name, QueueEventsOptions { connection: test_connection(), prefix: TEST_PREFIX, ..options.clone() })?
 }
 
 /// Everything that has happened, as `kind` or `kind:job`.
@@ -117,13 +117,7 @@ test "a listener wakes up as things happen, even after losing its connection" {
         scope {
             let next: std.tasks.Task<bool, Error> = fork {
                 let _ = std.tasks.sleep(std.time.millis(50)) ?? ()
-                let clients = Redis.run(queue.connection, "", command("CLIENT LIST"))?
-                for line in (reply_text(clients) ?? "").split("\n") {
-                    if line.contains(":qe") && line.contains(queue.keys.client_name("")) {
-                        let id = line[3..line.find(" ") ?? 3].clone()
-                        let _ = Redis.run(queue.connection, "", command("CLIENT KILL ID $id"))?
-                    }
-                }
+                kill_clients(queue, queue.keys.client_name(":qe"))?
                 let _ = std.tasks.sleep(std.time.millis(50)) ?? ()
                 let _ = queue.add("late", 0u64)?
                 true

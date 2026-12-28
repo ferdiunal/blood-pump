@@ -1,0 +1,34 @@
+/// Renders the pages of a report in parallel and then binds them together.
+namespace examples.flow
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
+        try { build_report()? } catch { e => {
+            examples.say("failed: $e")
+            return 1
+        } }
+        0
+    }
+}
+
+priv fn build_report() needs { bullmq.Redis, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { bullmq.Error } {
+    let flows = bullmq.FlowProducer.open(connection: examples.connection())?
+    defer flows.close()
+    let flow = flows.add(bullmq.FlowJob {
+        name: "bind"
+        queue: "reports"
+        children: [bullmq.FlowJob { name: "page", queue: "reports", data: bullmq.json(n) } for n in 1..5u64]
+    })?
+    examples.say("added report ${flow.job.id} with ${flow.children.len()} pages")
+
+    let worker = bullmq.Worker.open("reports", connection: examples.connection(), concurrency: 4)?
+    defer worker.close()
+    worker.run() { mut job, _ =>
+        if job.name == "page" { return .Ok(bullmq.json("page ${job.data.encode()}")) }
+        let pages = match try job.children_values() { .Ok(pages) => pages, .Err(e) => return .Err(e) }
+        examples.say("binding ${pages.len()} pages")
+        // This example has nothing else to do.
+        worker.stop()
+        .Ok(bullmq.json(pages.len()))
+    }?
+}

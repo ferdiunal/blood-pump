@@ -1,0 +1,10 @@
+/// Programs that show how to use bullmq. Run one from this directory, for
+/// example `blood run examples.worker.main`.
+Package {
+    name: "examples"
+    src: "src"
+    caps: [.Clock, .Fs, .Net, .Random, .Env, .Process, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bullmq", source: .Path { path: ".." }, caps: [.Clock, .Fs, .Net, .Random, .Env, .Scheduler, .Stdio] }
+    ]
+}

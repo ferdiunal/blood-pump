@@ -1,0 +1,59 @@
+/// Sends the emails added by `examples.producer.main` until interrupted with Ctrl-C,
+/// which lets running jobs finish first.
+namespace examples.worker
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
+        // Before any task starts, so that all threads leave the signals to us.
+        let signals = std.sys.Signals.open([.Int, .Term]) ?? return 1
+        let result = try send_emails(signals)
+        let _ = try signals.close()
+        if result is .Err(e) {
+            examples.say("failed: $e")
+            return 1
+        }
+        0
+    }
+}
+
+priv fn send_emails(signals: std.sys.SignalWatcher) needs { bullmq.Redis, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Signals, std.sys.Stdio } fails { bullmq.Error } {
+    let worker = bullmq.Worker.open("emails", connection: examples.connection(), name: "example", concurrency: 5)?
+    defer worker.close()
+    scope {
+        let run: std.tasks.Task<(), bullmq.Error> = fork {
+            worker.run() { mut job, ctx =>
+                match try job.decode<examples.Email>() {
+                    .Ok(email) => send(mut job, ctx, email),
+                    // Trying again would not make it any more readable.
+                    .Err(e) => .Err(.Unrecoverable("$e")),
+                }
+            }?
+        }
+        let log: std.tasks.Task<(), std.tasks.NoError> = fork { report(worker) }
+        let _ = try std.sys.Signals.wait(signals, .None)
+        examples.say("stopping")
+        worker.stop(10_000)
+        log.join_ok()
+        run.join()
+    }?
+}
+
+priv fn send(mut job: bullmq.Job, ctx: bullmq.JobContext, email: examples.Email) -> Result<std.json.Value, bullmq.Error> needs { bullmq.Redis, std.tasks.Tasks } {
+    if email.to.is_empty() { return .Err(.Failed("no recipient")) }
+    let _ = try ctx.update_progress(mut job, 50u64)
+    // Stands in for the real work. Returns early when the job is cancelled.
+    if ctx.token.wait_timeout(200_000_000) { return .Err(.Failed("cancelled")) }
+    .Ok(bullmq.json("sent to ${email.to}"))
+}
+
+priv fn report(worker: bullmq.Worker) needs { std.sys.Stdio } {
+    while worker.next_event() is .Some(event) {
+        match event {
+            .Ready => examples.say("waiting for jobs"),
+            .Completed { id, value } => examples.say("$id completed: ${value.encode()}"),
+            .Failed { id, reason, will_retry } => examples.say("$id failed: $reason${if will_retry { ", will retry" } else { "" }}"),
+            .Error(e) => examples.say("error: $e"),
+            _ => {}
+        }
+    }
+}

@@ -1,9 +1,17 @@
 namespace bullmq
 
-/// The server that integration tests run against.
+/// The server that integration tests run against: `REDIS_URL`, or the cluster
+/// with a node at `REDIS_CLUSTER`. `REDIS_CA` holds PEM certificates to trust.
 priv fn test_connection() -> ConnectionOptions needs { std.sys.Env } {
-    ConnectionOptions { url: std.sys.Env.var("REDIS_URL") ?? "redis://127.0.0.1:6379" }
+    ConnectionOptions {
+        url: std.sys.Env.var("REDIS_URL") ?? "redis://127.0.0.1:6379"
+        cluster_nodes: if std.sys.Env.var("REDIS_CLUSTER") is .Some(node) { [node] } else { [] }
+        root_certificates: std.sys.Env.var("REDIS_CA") ?? ""
+    }
 }
+
+/// Keeps all test queues in one slot of a cluster.
+priv const TEST_PREFIX: str = "{test}"
 
 /// Splits `text` at spaces, like `redis-cli`.
 priv fn command(text: str) -> Vec<redis.Arg> { [.Str(word.clone()) for word in text.split(" ")] }

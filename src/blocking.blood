@@ -1,25 +1,43 @@
 /// Commands that wait for something to happen on the server.
 namespace bullmq
 
-/// Options for a connection that spends its time waiting for the server.
-///
-/// It has no response timeout, because that would keep a cancelled task from
-/// leaving the wait. [[blocking_command]] limits the time instead.
-priv fn waiting_connection(options: ConnectionOptions, client_name: str) -> ConnectionOptions {
-    ConnectionOptions {
+/// A connection that spends its time waiting for the server.
+@derive(Copy)
+priv struct WaitingConnection {
+    priv connection: Connection
+    /// How long to block at most. Longer waits take several commands.
+    priv step_ms: u64
+}
+
+/// How much longer than asked the server may take to answer.
+priv const ANSWER_MS: u64 = 5_000
+
+priv fn open_waiting(options: ConnectionOptions, client_name: str) -> WaitingConnection needs { Redis } fails { Error } {
+    let own = ConnectionOptions {
         max_connections: 1
         client_name: client_name.clone()
-        response_timeout_ms: 0
         reconnect: Reconnect { max_retries: 0 }
         ..options.clone()
     }
+    let step_ms: u64 = 0
+    let url = if options.cluster_nodes.is_empty() { options.url } else { options.cluster_nodes[0] }
+    if !(redis_config(options, url)?.tls is .Disable) {
+        // Cancelling a task does not end a read over TLS, so keep them short.
+        step_ms = 1_000
+        own.response_timeout_ms = step_ms + ANSWER_MS
+    } else {
+        // With a response timeout, cancelling would not end other reads either.
+        step_ms = 5_000
+        own.response_timeout_ms = 0
+    }
+    WaitingConnection { connection: Redis.open(own)?, step_ms }
 }
 
-/// Runs a command that blocks for up to `wait_ms`, giving up on a server that
-/// does not answer by then.
-priv fn blocking_command(connection: Connection, key: str, command: [redis.Arg], wait_ms: u64) -> redis.Value needs { Redis, std.tasks.Tasks } fails { Error } {
+/// Runs a command that blocks for up to `wait_ms`, which should not exceed the
+/// connection's `step_ms`. Fails when the server does not answer in time.
+priv fn wait_for_reply(waiting: WaitingConnection, key: str, command: [redis.Arg], wait_ms: u64) -> redis.Value needs { Redis, std.tasks.Tasks } fails { Error } {
     let result: Result<redis.Value, Error> = try {
-        with_timeout(std.time.millis((wait_ms + 5_000).to_i64())) { try Redis.run(connection, key, command) }
+        with_timeout(std.time.millis((wait_ms + ANSWER_MS).to_i64())) { try Redis.run(waiting.connection, key, command) }
     } catch { std.tasks.Timeout {} => .Err(.Redis(.Timeout("waiting for the server"))) }
     result?
 }

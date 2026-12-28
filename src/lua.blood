@@ -4004,40 +4004,6 @@ return results
 "#
 }
 
-priv const SCRIPT_GET_DEPENDENCY_COUNTS: Script = Script {
-    name: "getDependencyCounts"
-    keys: 4
-    sha: "eb499927f69f6cfb6bf1a04611a4af09c3f76df9"
-    source: r#"--[[
-  Get counts per child states
-    Input:
-      KEYS[1]    processed key
-      KEYS[2]    unprocessed key
-      KEYS[3]    ignored key
-      KEYS[4]    failed key
-      ARGV[1...] types
-]]
-local rcall = redis.call;
-local processedKey = KEYS[1]
-local unprocessedKey = KEYS[2]
-local ignoredKey = KEYS[3]
-local failedKey = KEYS[4]
-local results = {}
-for i = 1, #ARGV do
-  if ARGV[i] == "processed" then
-    results[#results+1] = rcall("HLEN", processedKey)
-  elseif ARGV[i] == "unprocessed" then
-    results[#results+1] = rcall("SCARD", unprocessedKey)
-  elseif ARGV[i] == "ignored" then
-    results[#results+1] = rcall("HLEN", ignoredKey)
-  else
-    results[#results+1] = rcall("ZCARD", failedKey)
-  end
-end
-return results
-"#
-}
-
 priv const SCRIPT_GET_JOB_SCHEDULER: Script = Script {
     name: "getJobScheduler"
     keys: 1
@@ -4398,135 +4364,6 @@ if rcall("ZSCORE", KEYS[7], ARGV[1]) then
   return "waiting-children"
 end
 return "unknown"
-"#
-}
-
-priv const SCRIPT_GET_STATE_V2: Script = Script {
-    name: "getStateV2"
-    keys: 8
-    sha: "5e107aa7dd123c4a80fc40151f8d25596c39353a"
-    source: r#"--[[
-  Get a job state
-  Input: 
-    KEYS[1] 'completed' key,
-    KEYS[2] 'failed' key
-    KEYS[3] 'delayed' key
-    KEYS[4] 'active' key
-    KEYS[5] 'wait' key
-    KEYS[6] 'paused' key
-    KEYS[7] 'waiting-children' key
-    KEYS[8] 'prioritized' key
-    ARGV[1] job id
-  Output:
-    'completed'
-    'failed'
-    'delayed'
-    'active'
-    'waiting'
-    'waiting-children'
-    'unknown'
-]]
-local rcall = redis.call
-if rcall("ZSCORE", KEYS[1], ARGV[1]) then
-  return "completed"
-end
-if rcall("ZSCORE", KEYS[2], ARGV[1]) then
-  return "failed"
-end
-if rcall("ZSCORE", KEYS[3], ARGV[1]) then
-  return "delayed"
-end
-if rcall("ZSCORE", KEYS[8], ARGV[1]) then
-  return "prioritized"
-end
-if rcall("LPOS", KEYS[4] , ARGV[1]) then
-  return "active"
-end
-if rcall("LPOS", KEYS[5] , ARGV[1]) then
-  return "waiting"
-end
-if rcall("LPOS", KEYS[6] , ARGV[1]) then
-  return "waiting"
-end
-if rcall("ZSCORE", KEYS[7] , ARGV[1]) then
-  return "waiting-children"
-end
-return "unknown"
-"#
-}
-
-priv const SCRIPT_IS_FINISHED: Script = Script {
-    name: "isFinished"
-    keys: 3
-    sha: "33f7e6ddf1cc5ff38caa5f4335c04401215c0390"
-    source: r#"--[[
-  Checks if a job is finished (.i.e. is in the completed or failed set)
-  Input: 
-    KEYS[1] completed key
-    KEYS[2] failed key
-    KEYS[3] job key
-    ARGV[1] job id
-    ARGV[2] return value?
-  Output:
-    0 - Not finished.
-    1 - Completed.
-    2 - Failed.
-   -1 - Missing job. 
-]]
-local rcall = redis.call
-if rcall("EXISTS", KEYS[3]) ~= 1 then
-  if ARGV[2] == "1" then
-    return {-1,"Missing key for job " .. KEYS[3] .. ". isFinished"}
-  end  
-  return -1
-end
-if rcall("ZSCORE", KEYS[1], ARGV[1]) then
-  if ARGV[2] == "1" then
-    local returnValue = rcall("HGET", KEYS[3], "returnvalue")
-    return {1,returnValue}
-  end
-  return 1
-end
-if rcall("ZSCORE", KEYS[2], ARGV[1]) then
-  if ARGV[2] == "1" then
-    local failedReason = rcall("HGET", KEYS[3], "failedReason")
-    return {2,failedReason}
-  end
-  return 2
-end
-if ARGV[2] == "1" then
-  return {0}
-end
-return 0
-"#
-}
-
-priv const SCRIPT_IS_JOB_IN_LIST: Script = Script {
-    name: "isJobInList"
-    keys: 1
-    sha: "0949ff9d2fb7c0195900673e3803be7c7b925d18"
-    source: r#"--[[
-  Checks if job is in a given list.
-  Input:
-    KEYS[1]
-    ARGV[1]
-  Output:
-    1 if element found in the list.
-]]
--- Includes
---[[
-  Function to check if an item belongs to a list.
-]]
-local function checkItemInList(list, item)
-  for _, v in pairs(list) do
-    if v == item then
-      return 1
-    end
-  end
-  return nil
-end
-local items = redis.call("LRANGE", KEYS[1] , 0, -1)
-return checkItemInList(items, ARGV[1])
 "#
 }
 
@@ -7429,28 +7266,6 @@ end
 "#
 }
 
-priv const SCRIPT_RELEASE_LOCK: Script = Script {
-    name: "releaseLock"
-    keys: 1
-    sha: "8193548d62b0cd9223df46482777b662a185e8d6"
-    source: r#"--[[
-  Release lock
-    Input:
-      KEYS[1] 'lock',
-      ARGV[1]  token
-      ARGV[2]  lock duration in milliseconds
-    Output:
-      "OK" if lock extended successfully.
-]]
-local rcall = redis.call
-if rcall("GET", KEYS[1]) == ARGV[1] then
-  return rcall("DEL", KEYS[1])
-else
-  return 0
-end
-"#
-}
-
 priv const SCRIPT_RELEASE_PARENT_IF_NO_PENDING_DEPENDENCIES: Script = Script {
     name: "releaseParentIfNoPendingDependencies"
     keys: 2
@@ -8200,80 +8015,6 @@ return 1
 "#
 }
 
-priv const SCRIPT_REMOVE_ORPHANED_JOBS: Script = Script {
-    name: "removeOrphanedJobs"
-    keys: 1
-    sha: "cc9ac326ca56ab0c0d67615b0ed1230b49161753"
-    source: r#"--[[
-  Removes orphaned job keys that exist in Redis but are not referenced
-  in any queue state set. Checks each candidate atomically.
-  Input:
-    KEYS[1]  base prefix key including trailing colon (e.g. bull:queueName:)
-    ARGV[1]  number of state key suffixes
-    ARGV[2 .. 1+N]  state key suffixes (e.g. active, wait, completed, ...)
-    ARGV[2+N]  number of job sub-key suffixes
-    ARGV[3+N .. 2+N+M]  job sub-key suffixes (e.g. logs, dependencies, ...)
-    ARGV[3+N+M .. end]  candidate job IDs to check
-  Output:
-    number of removed jobs
-]]
-local rcall = redis.call
-local basePrefix = KEYS[1]
--- Parse state key suffixes and cache their full key names + types.
-local stateKeyCount = tonumber(ARGV[1])
-local stateKeys = {}
-local stateKeyTypes = {}
-for i = 1, stateKeyCount do
-  local fullKey = basePrefix .. ARGV[1 + i]
-  stateKeys[i] = fullKey
-  stateKeyTypes[i] = rcall('TYPE', fullKey)['ok']
-end
--- Parse job sub-key suffixes.
-local subKeyCountIdx = 2 + stateKeyCount
-local subKeyCount = tonumber(ARGV[subKeyCountIdx])
-local subKeySuffixes = {}
-for i = 1, subKeyCount do
-  subKeySuffixes[i] = ARGV[subKeyCountIdx + i]
-end
--- Process candidate job IDs.
-local candidateStart = subKeyCountIdx + subKeyCount + 1
-local removedCount = 0
-for c = candidateStart, #ARGV do
-  local jobId = ARGV[c]
-  local found = false
-  for i = 1, stateKeyCount do
-    local kt = stateKeyTypes[i]
-    if kt == 'list' then
-      if rcall('LPOS', stateKeys[i], jobId) then
-        found = true
-        break
-      end
-    elseif kt == 'zset' then
-      if rcall('ZSCORE', stateKeys[i], jobId) then
-        found = true
-        break
-      end
-    elseif kt == 'set' then
-      if rcall('SISMEMBER', stateKeys[i], jobId) == 1 then
-        found = true
-        break
-      end
-    end
-  end
-  if not found then
-    local jobKey = basePrefix .. jobId
-    local keysToDelete = { jobKey }
-    for _, suffix in ipairs(subKeySuffixes) do
-      keysToDelete[#keysToDelete + 1] = jobKey .. ':' .. suffix
-    end
-    rcall('DEL', unpack(keysToDelete))
-    removedCount = removedCount + 1
-  end
-end
-return removedCount
-"#
-}
-
 priv const SCRIPT_REMOVE_UNPROCESSED_CHILDREN: Script = Script {
     name: "removeUnprocessedChildren"
     keys: 2
@@ -8933,30 +8674,6 @@ if rcall("EXISTS", jobKey) == 1 then
   -- Emit waiting event
   rcall("XADD", KEYS[6], "MAXLEN", "~", maxEvents, "*", "event", "waiting",
     "jobId", ARGV[4], "prev", "active")
-  return 0
-else
-  return -1
-end
-"#
-}
-
-priv const SCRIPT_SAVE_STACKTRACE: Script = Script {
-    name: "saveStacktrace"
-    keys: 1
-    sha: "ab2818154a3f405adad5e01b769e79c50fb9e615"
-    source: r#"--[[
-  Save stacktrace and failedReason.
-  Input:
-    KEYS[1] job key
-    ARGV[1]  stacktrace
-    ARGV[2]  failedReason
-  Output:
-     0 - OK
-    -1 - Missing key
-]]
-local rcall = redis.call
-if rcall("EXISTS", KEYS[1]) == 1 then
-  rcall("HMSET", KEYS[1], "stacktrace", ARGV[1], "failedReason", ARGV[2])
   return 0
 else
   return -1

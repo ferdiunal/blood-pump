@@ -96,7 +96,7 @@ pub struct Worker {
     pub keys: Keys
     pub connection: Connection
     /// Used only to wait for jobs, and named so that others can find it.
-    priv blocking: Connection
+    priv blocking: WaitingConnection
     priv options: WorkerOptions
     priv concurrency: std.sync.Atomic<u64>
     /// Slots in use, including while one fetches its next job.
@@ -143,7 +143,7 @@ pub fn Worker.open(queue: str, options: WorkerOptions = WorkerOptions {}) -> Wor
     let keys = Keys { prefix: options.prefix.clone(), name: queue.clone() }
     let connection = Redis.open(options.connection)?
     let client_name = keys.client_name(if options.name.is_empty() { "" } else { ":w:${options.name}" })
-    let blocking = match try Redis.open(waiting_connection(options.connection, client_name)) {
+    let blocking = match try open_waiting(options.connection, client_name) {
         .Ok(blocking) => blocking,
         .Err(e) => {
             Redis.close(connection)
@@ -180,7 +180,7 @@ pub fn Worker.close(move worker: Worker) needs { Redis } {
     std.sync.Channel.release(move changes)
     std.sync.Channel.release(move events)
     Redis.close(connection)
-    Redis.close(blocking)
+    Redis.close(blocking.connection)
 }
 
 /// Processes jobs until [[Worker.stop]], or until the surrounding task is
@@ -321,12 +321,18 @@ priv fn wait_for_job(worker: Worker, timeout_ms: u64) needs { Redis, std.tasks.T
     }
 }
 
-/// Waits for a producer's marker.
+/// Waits for a producer's marker. Returns `.Null` when none comes in time.
 priv fn pop_marker(worker: Worker, timeout_ms: u64) -> redis.Value needs { Redis, std.tasks.Tasks } fails { Error } {
     let marker = worker.keys.key("marker")
-    // Redis takes zero, or what it rounds to that, as for ever.
-    let seconds = std.num.max(timeout_ms, 2).to_f64() / 1000.0
-    blocking_command(worker.blocking, marker, [.Str("BZPOPMIN"), text_arg(marker), .Float(seconds)], timeout_ms)?
+    let left = timeout_ms
+    while true {
+        // Redis takes zero, or what it rounds to that, as for ever.
+        let step = std.num.max(std.num.min(left, worker.blocking.step_ms), 2)
+        let reply = wait_for_reply(worker.blocking, marker, [.Str("BZPOPMIN"), text_arg(marker), .Float(step.to_f64() / 1000.0)], step)?
+        if step >= left || !(reply is .Null) || std.tasks.scope_cancelled() { return reply }
+        left -= step
+    }
+    .Null
 }
 
 /// Makes the driver look at the worker's state again.

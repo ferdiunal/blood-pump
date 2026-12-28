@@ -1,0 +1,39 @@
+/// Runs a job every second and one each weekday morning, for five seconds.
+namespace examples.schedule
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
+        try { run()? } catch { e => {
+            examples.say("failed: $e")
+            return 1
+        } }
+        0
+    }
+}
+
+priv fn run() needs { bullmq.Redis, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { bullmq.Error } {
+    let queue = bullmq.Queue.open("chores", connection: examples.connection())?
+    defer queue.close()
+    let _ = queue.upsert_scheduler("heartbeat", every_ms: 1_000)?
+    let _ = queue.upsert_scheduler("report", pattern: "0 9 * * 1-5", tz: "Europe/Istanbul", data: bullmq.json("daily"))?
+    for scheduler in queue.schedulers()? {
+        examples.say("${scheduler.id} is due at ${scheduler.next_ms}")
+    }
+
+    let worker = bullmq.Worker.open("chores", connection: examples.connection())?
+    defer worker.close()
+    scope {
+        let stop: std.tasks.Task<(), std.tasks.NoError> = fork {
+            let _ = try std.tasks.sleep(std.time.seconds(5))
+            worker.stop()
+        }
+        let result = try worker.run() { mut job, _ =>
+            examples.say("${job.name} ran as ${job.id}")
+            .Ok(.Null)
+        }
+        stop.join_ok()
+        if result is .Err(e) { examples.say("cannot run: $e") }
+    }
+    let _ = queue.remove_scheduler("heartbeat")?
+    let _ = queue.remove_scheduler("report")?
+}

@@ -21,7 +21,7 @@ pub struct QueueEventsOptions {
 /// ```
 pub struct QueueEvents {
     pub keys: Keys
-    pub connection: Connection
+    priv waiting: WaitingConnection
     priv last_id: str
     /// Read from Redis but not handed out yet, the newest first.
     priv unread: Vec<QueueEvent>
@@ -63,9 +63,6 @@ pub enum QueueEventKind {
     Other { name: str, fields: Map<str, str> }
 }
 
-/// How long one read blocks. Longer waits are made of several.
-priv const EVENT_WAIT_MS: u64 = 5_000
-
 /// Most events to fetch at once.
 priv const EVENT_BATCH: u64 = 1_000
 
@@ -73,22 +70,22 @@ pub fn QueueEvents.open(queue: str, options: QueueEventsOptions = QueueEventsOpt
     check_queue_name(queue)?
     check_prefix(options.prefix)?
     let keys = Keys { prefix: options.prefix.clone(), name: queue.clone() }
-    let connection = Redis.open(waiting_connection(options.connection, keys.client_name(":qe")))?
+    let waiting = open_waiting(options.connection, keys.client_name(":qe"))?
     let last_id = if options.after.is_empty() {
-        match try newest_event(connection, keys) {
+        match try newest_event(waiting.connection, keys) {
             .Ok(id) => id,
             .Err(e) => {
-                Redis.close(connection)
+                Redis.close(waiting.connection)
                 fail e
             }
         }
     } else {
         options.after.clone()
     }
-    QueueEvents { keys, connection, last_id, unread: [] }
+    QueueEvents { keys, waiting, last_id, unread: [] }
 }
 
-pub fn QueueEvents.close(events: QueueEvents) needs { Redis } { Redis.close(events.connection) }
+pub fn QueueEvents.close(events: QueueEvents) needs { Redis } { Redis.close(events.waiting.connection) }
 
 /// The id of the last event so far, so that none between now and the first
 /// read is missed.
@@ -110,8 +107,8 @@ pub fn QueueEvents.next(mut events: QueueEvents, wait_ms: Option<u64> = .None) -
     while events.unread.is_empty() {
         if std.tasks.scope_cancelled() { return .None }
         let block_ms = match wait_ms {
-            .Some(limit) => std.num.min(limit.saturating_sub(now_ms() - started), EVENT_WAIT_MS),
-            .None => EVENT_WAIT_MS,
+            .Some(limit) => std.num.min(limit.saturating_sub(now_ms() - started), events.waiting.step_ms),
+            .None => events.waiting.step_ms,
         }
         match try read_events(mut events, block_ms) {
             .Ok(_) => failures = 0,
@@ -135,7 +132,7 @@ priv fn read_events(mut events: QueueEvents, block_ms: u64) needs { Redis, std.t
     // Blocking for zero milliseconds would mean for ever.
     if block_ms > 0 { command.append_move([.Str("BLOCK"), .Uint(block_ms)]) }
     command.append_move([.Str("STREAMS"), text_arg(key), text_arg(events.last_id)])
-    let streams = reply_items(blocking_command(events.connection, key, command, block_ms)?)
+    let streams = reply_items(wait_for_reply(events.waiting, key, command, block_ms)?)
     if streams.is_empty() { return }
     let stream = reply_items(streams[0].clone())
     if stream.len() < 2 { return }

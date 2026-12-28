@@ -1,0 +1,29 @@
+/// Adds a few emails for `examples.worker.main` to send.
+namespace examples.producer
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bullmq.Redis.Live } {
+        try { add_emails()? } catch { e => {
+            examples.say("failed: $e")
+            return 1
+        } }
+        0
+    }
+}
+
+priv fn add_emails() needs { bullmq.Redis, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { bullmq.Error } {
+    let queue = bullmq.Queue.open("emails", connection: examples.connection(), job: bullmq.JobOptions { attempts: 3, backoff: .Exponential(500) })?
+    defer queue.close()
+
+    let welcome = queue.add("welcome", examples.Email { to: "ada@example.com", subject: "Hello" })?
+    examples.say("added ${welcome.id}")
+
+    let reminder = queue.add("reminder", examples.Email { to: "ada@example.com", subject: "Still there?" }, delay_ms: 2_000)?
+    examples.say("added ${reminder.id}, due in 2 seconds")
+
+    let urgent = queue.add("alert", examples.Email { to: "ops@example.com", subject: "Disk full" }, priority: 1)?
+    examples.say("added ${urgent.id} with priority")
+
+    let counts = queue.counts()?
+    examples.say("${counts.pending()} jobs pending")
+}

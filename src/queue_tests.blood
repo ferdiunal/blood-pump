@@ -3,7 +3,7 @@ namespace bullmq
 priv fn test_name() -> str needs { std.sys.Random } fails { std.os.Errno } { "test-${std.Uuid.v4()?.text()}" }
 
 priv fn test_queue(options: JobOptions = JobOptions {}) -> Queue needs { std.sys.Env, std.sys.Random, Redis } fails { std.os.Errno, Error } {
-    Queue.open(test_name()?, connection: test_connection(), job: options.clone())?
+    Queue.open(test_name()?, connection: test_connection(), prefix: TEST_PREFIX, job: options.clone())?
 }
 
 priv fn destroy(queue: Queue) needs { Redis } {
@@ -12,6 +12,18 @@ priv fn destroy(queue: Queue) needs { Redis } {
         .Err(e) => assert e is .ConnectionClosed,
     }
     queue.close()
+}
+
+/// Breaks the connections to the queue's node that are named `client`.
+priv fn kill_clients(queue: Queue, client: str) needs { Redis } fails { Error } {
+    let node = queue.keys.key("marker")
+    let clients = reply_text(Redis.run(queue.connection, node, command("CLIENT LIST"))?) ?? ""
+    for line in clients.lines() {
+        if line.contains(" name=$client ") {
+            let id = line[3..line.find(" ") ?? 3].clone()
+            let _ = Redis.run(queue.connection, node, command("CLIENT KILL ID $id"))?
+        }
+    }
 }
 
 priv fn read_job(queue: Queue, id: str) -> Job needs { Redis } fails { Error } {
@@ -37,7 +49,7 @@ test "an added job reads back as it was written" {
         assert job.options == added.options && job.options.attempts == 3
         assert job.timestamp_ms == added.timestamp_ms
         assert job.state()? is .Waiting && job.is_waiting()?
-        assert job.key() == "bull:${queue.name}:1"
+        assert job.key() == "$TEST_PREFIX:${queue.name}:1"
         assert field(hash_of(queue, "1")?, "data") == "{\"to\":\"ann\",\"retries\":2}"
         assert queue.job("missing")? is .None
         assert queue.job_state("missing")? is .Unknown
@@ -251,7 +263,7 @@ test "obliterating leaves nothing behind" {
         let queue = test_queue()?
         for i in 0..20u64 { let _ = queue.add("n", i)? }
         queue.obliterate(batch: 3)?
-        assert reply_items(Redis.run(queue.connection, "", [.Str("KEYS"), .Str("${queue.keys.base()}*")])?).is_empty()
+        assert reply_items(Redis.run(queue.connection, queue.keys.base(), [.Str("KEYS"), .Str("${queue.keys.base()}*")])?).is_empty()
         assert queue.trim_events(0)? == 0
         queue.close()
         assert (try queue.counts()) is .Err(.ConnectionClosed)

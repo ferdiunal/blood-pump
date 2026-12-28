@@ -1,0 +1,15 @@
+/// What the examples have in common.
+namespace examples
+
+@derive(std.Json)
+pub struct Email {
+    pub to: str
+    pub subject: str
+}
+
+/// Connects to `REDIS_URL`, or to localhost without it.
+pub fn connection() -> bullmq.ConnectionOptions needs { std.sys.Env } {
+    bullmq.ConnectionOptions { url: std.sys.Env.var("REDIS_URL") ?? "redis://127.0.0.1:6379" }
+}
+
+pub fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$line\n") ?? () }

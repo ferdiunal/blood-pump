@@ -10,7 +10,7 @@ priv fn script_of(source: str) -> Script {
 }
 
 priv fn is_loaded(connection: Connection, script: Script) -> bool needs { Redis } fails { Error } {
-    reply_items(Redis.run(connection, "", command("SCRIPT EXISTS ${script.sha}"))?)[0] == .Int(1)
+    reply_items(Redis.run(connection, "bullmq-test", command("SCRIPT EXISTS ${script.sha}"))?)[0] == .Int(1)
 }
 
 test "an unknown script is sent once and then runs by digest" {

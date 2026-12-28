@@ -1,0 +1,48 @@
+/// Measures how fast jobs are added and processed:
+/// `blood run --release examples.benchmark.main -- [JOBS] [CONCURRENCY]`.
+namespace examples.benchmark
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
+        let jobs = (std.sys.Env.arg(0) ?? "").parse_u64() ?? 10_000
+        let concurrency = (std.sys.Env.arg(1) ?? "").parse_u64() ?? 50
+        try { measure(std.num.max(jobs, 1), std.num.max(concurrency, 1))? } catch { e => {
+            examples.say("failed: $e")
+            return 1
+        } }
+        0
+    }
+}
+
+priv const BATCH: u64 = 1_000
+
+priv fn measure(jobs: u64, concurrency: u64) needs { bullmq.Redis, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { bullmq.Error } {
+    let queue = bullmq.Queue.open("benchmark", connection: examples.connection())?
+    defer queue.close()
+    queue.obliterate(force: true)?
+
+    let started = std.sys.Clock.now()
+    let left = jobs
+    while left > 0 {
+        let batch = std.num.min(left, BATCH)
+        let _ = queue.add_bulk([bullmq.BulkJob { name: "work", data: bullmq.json(i) } for i in 0..batch])?
+        left -= batch
+    }
+    report("added in bulk", jobs, started)
+
+    let worker = bullmq.Worker.open("benchmark", connection: examples.connection(), concurrency: concurrency, remove_on_complete: .Immediate)?
+    defer worker.close()
+    let done = std.sync.Atomic.new(0u64)
+    started = std.sys.Clock.now()
+    worker.run() { mut _job, _ =>
+        if done.fetch_add(1, .SeqCst) + 1 == jobs { worker.stop() }
+        .Ok(.Null)
+    }?
+    report("processed with concurrency $concurrency", jobs, started)
+    queue.obliterate(force: true)?
+}
+
+priv fn report(what: str, jobs: u64, started_ns: u64) needs { std.sys.Clock, std.sys.Stdio } {
+    let ms = std.num.max((std.sys.Clock.now() - started_ns) / 1_000_000, 1)
+    examples.say("$jobs jobs $what in $ms ms, ${jobs * 1000 / ms} per second")
+}

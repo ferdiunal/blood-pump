@@ -1,0 +1,26 @@
+/// Prints what happens in the `emails` queue, whoever causes it.
+namespace examples.events
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
+        try { follow()? } catch { e => {
+            examples.say("failed: $e")
+            return 1
+        } }
+        0
+    }
+}
+
+priv fn follow() needs { bullmq.Redis, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { bullmq.Error } {
+    let events = bullmq.QueueEvents.open("emails", connection: examples.connection())?
+    defer events.close()
+    examples.say("listening")
+    while events.next()? is .Some(event) {
+        match event.kind {
+            .Added { name } => examples.say("${event.job_id} added: $name"),
+            .Completed(value) => examples.say("${event.job_id} completed: ${value.encode()}"),
+            .Failed { reason } => examples.say("${event.job_id} failed: $reason"),
+            _ => {}
+        }
+    }
+}
