@@ -149,6 +149,66 @@ test "cancelling the task around a listener ends its wait" {
     }
 }
 
+test "finished jobs are counted per period, from where the last count ended" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let started = now_ms()
+        let clumsy = test_worker(queue)?
+        defer clumsy.close()
+        let _ = queue.add("n", 0u64, attempts: 2)?
+        let _ = run_until(clumsy, 2) { mut _job, _ => .Err(.Failed("broken")) }
+        let first = queue.finished_since("$started", 60_000)?
+        assert first.counts.len() == 1 && !first.has_more && first.missing_until_ms == 0
+        let period = first.counts[0]
+        // A failure that is followed by another attempt does not count.
+        assert period.completed == 0 && period.failed == 1
+        assert period.time_ms % 60_000 == 0 && period.time_ms <= now_ms() && period.time_ms + 60_000 > started
+
+        let worker = test_worker(queue)?
+        defer worker.close()
+        for _ in 0..3u64 {
+            let _ = queue.add("n", 0u64, remove_on_complete: .Immediate)?
+            let job = worker.try_next_job()?.get()?
+            job.move_to_completed(0u64)?
+        }
+        let completed: u64 = 0
+        let after = first.last_id.clone()
+        let rounds: u64 = 0
+        let has_more = true
+        while has_more {
+            let next = queue.finished_since(after, 1_000, 2)?
+            for count in next.counts {
+                completed += count.completed
+                assert count.failed == 0
+            }
+            after = next.last_id.clone()
+            has_more = next.has_more
+            rounds += 1
+        }
+        assert completed == 3 && rounds > 3
+        let nothing = queue.finished_since(after)?
+        assert nothing.counts.is_empty() && nothing.last_id == after && !nothing.has_more
+        assert (try queue.finished_since("0", 0)) is .Err(.InvalidConfig(_))
+    }
+}
+
+test "counting tells from when on it is complete" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let meta = queue.keys.key("meta")
+        let _ = Redis.run(queue.connection, meta, [.Str("HSET"), text_arg(meta), .Str("opts.maxLenEvents"), .Uint(10)])?
+        // Redis deletes old events in blocks of a hundred.
+        for i in 0..300u64 { let _ = queue.add("n", i)? }
+        let oldest = queue.recent_events(1_000)?
+        assert oldest.len() < 600
+        let found = queue.finished_since("0")?
+        assert oldest[oldest.len() - 1].id.starts_with("${found.missing_until_ms}-")
+        assert queue.finished_since("${now_ms()}")?.missing_until_ms == 0
+    }
+}
+
 test "unknown events are passed on" {
     let fields: Map<str, str> = Map.new()
     fields.insert("event", "future")

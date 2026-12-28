@@ -140,6 +140,49 @@ pub fn Queue.recent_events(queue: Queue, count: u64 = 100, after: str = "") -> V
     events
 }
 
+/// How many jobs finished in one period.
+@derive(Copy, std.Eq, std.Show)
+pub struct FinishedCount {
+    /// When the period begins, as Unix time.
+    pub time_ms: u64
+    pub completed: u64
+    pub failed: u64
+}
+
+pub struct FinishedCounts {
+    /// Of the periods in which any job finished, the oldest first.
+    pub counts: Vec<FinishedCount>
+    /// Where to go on counting.
+    pub last_id: str
+    /// Whether there may be later events already.
+    pub has_more: bool
+    /// Events from before this time are no longer stored, although some were
+    /// asked for. Zero if none are missing.
+    pub missing_until_ms: u64
+}
+
+/// Counts the jobs that have completed, or failed for good, in every period of
+/// `period_ms`. Starts after `after`, a [[QueueEvent.id]] or a Unix time in
+/// milliseconds, and looks at no more than `max_events` events.
+///
+/// A period may be counted in parts: the next call goes on in the middle of it.
+pub fn Queue.finished_since(queue: Queue, after: str, period_ms: u64 = 1_000, max_events: u64 = 1_000) -> FinishedCounts needs { Redis } fails { Error } {
+    if period_ms == 0 || max_events == 0 { fail .InvalidConfig("There is nothing to count in no time or no events") }
+    let reply = run_script(queue.connection, SCRIPT_COUNT_FINISHED, keys_of(queue.keys, ["events", "meta"]), [text_arg(after), .Uint(period_ms), .Uint(max_events)])?
+    let parts = reply_items(reply)
+    let numbers = [reply_u64(number) for number in reply_items(parts[3].clone())]
+    let counts: Vec<FinishedCount> = []
+    for i in 0..numbers.len() / 3 {
+        counts.push(FinishedCount { time_ms: numbers[3 * i], completed: numbers[3 * i + 1], failed: numbers[3 * i + 2] })
+    }
+    FinishedCounts {
+        counts
+        last_id: reply_text(parts[0]) ?? after.clone()
+        has_more: reply_u64(parts[1]) == 1
+        missing_until_ms: reply_u64(parts[2])
+    }
+}
+
 /// Reads one entry of the stream.
 priv fn event_in(entry: redis.Value) -> Option<QueueEvent> {
     let parts = reply_items(entry.clone())

@@ -3591,6 +3591,68 @@ return result[1]
 "#
 }
 
+priv const SCRIPT_COUNT_FINISHED: Script = Script {
+    name: "countFinished"
+    keys: 2
+    sha: "dfa4664bb074ca16d3a5bf93a74ad95d38f42878"
+    source: r#"--[[
+  Counts the jobs that have completed or failed since an event. This is not one
+  of BullMQ's scripts.
+
+  Input:
+    KEYS[1] events stream key
+    KEYS[2] meta key
+    ARGV[1] id of the event to start after, or a time in milliseconds
+    ARGV[2] milliseconds that share a count
+    ARGV[3] how many events to look at
+  Output:
+    [1] id of the last event looked at, or ARGV[1]
+    [2] 1 if there may be more
+    [3] time in milliseconds before which events are missing, or 0
+    [4] start of a period, completed, failed, start of the next one, ...
+]]
+local rcall = redis.call
+local after, period, most = ARGV[1], tonumber(ARGV[2]), tonumber(ARGV[3])
+
+local function timeOf(id) return tonumber(string.match(id, "^%d+")) end
+
+local missing = 0
+local first = rcall("XRANGE", KEYS[1], "-", "+", "COUNT", 1)[1]
+if first and timeOf(first[1]) > timeOf(after)
+    and rcall("XLEN", KEYS[1]) >= (tonumber(rcall("HGET", KEYS[2], "opts.maxLenEvents")) or 10000) then
+  missing = timeOf(first[1])
+end
+
+local last, counts = after, {}
+-- Redis before 6.2 cannot leave out the start of a range itself.
+local entries = rcall("XRANGE", KEYS[1], after, "+", "COUNT", most + 1)
+for _, entry in ipairs(entries) do
+  last = entry[1]
+  if last ~= after then
+    local fields, kind = entry[2], nil
+    for i = 1, #fields, 2 do
+      if fields[i] == "event" then
+        kind = fields[i + 1]
+        break
+      end
+    end
+    if kind == "completed" or kind == "failed" then
+      local start = timeOf(last)
+      start = start - start % period
+      if counts[#counts - 2] ~= start then
+        counts[#counts + 1] = start
+        counts[#counts + 1] = 0
+        counts[#counts + 1] = 0
+      end
+      local at = kind == "completed" and #counts - 1 or #counts
+      counts[at] = counts[at] + 1
+    end
+  end
+end
+return {last, #entries > most and 1 or 0, missing, counts}
+"#
+}
+
 priv const SCRIPT_DRAIN: Script = Script {
     name: "drain"
     keys: 5
@@ -10516,7 +10578,7 @@ end
 "#
 }
 
-priv const SCRIPTS: [Script; 46] = [
+priv const SCRIPTS: [Script; 47] = [
     SCRIPT_ADD_DELAYED_JOB
     SCRIPT_ADD_JOB_SCHEDULER
     SCRIPT_ADD_LOG
@@ -10526,6 +10588,7 @@ priv const SCRIPTS: [Script; 46] = [
     SCRIPT_CHANGE_DELAY
     SCRIPT_CHANGE_PRIORITY
     SCRIPT_CLEAN_JOBS_IN_SET
+    SCRIPT_COUNT_FINISHED
     SCRIPT_DRAIN
     SCRIPT_EXTEND_LOCK
     SCRIPT_EXTEND_LOCKS
