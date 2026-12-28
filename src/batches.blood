@@ -1,0 +1,191 @@
+/// Processing several jobs at once.
+namespace bullmq
+
+@derive(Copy, Eq, Show)
+pub struct BatchOptions {
+    /// Most jobs per batch.
+    pub size: u64 = 10
+    /// Wait until there are this many jobs. Jobs that have a [[Group]] do not
+    /// wait for each other without `group_affinity`.
+    pub min_size: u64 = 1
+    /// Wait no longer than this for `min_size` jobs. Zero is no limit.
+    pub timeout_ms: u64 = 0
+    /// Fill each batch either with jobs of a single group or with jobs that have
+    /// none. `min_size` and `timeout_ms` then apply to each group.
+    ///
+    /// Set [[GroupLimits.concurrency]] to `size` as well to run no more than one
+    /// batch of a group at a time.
+    pub group_affinity: bool = false
+}
+
+/// Jobs to be processed together. See [[Worker.run_batches]].
+pub struct Batch {
+    pub jobs: Vec<Job>
+    /// What becomes of each job if the processor ends well.
+    priv outcomes: Vec<Result<std.json.Value, Error>>
+}
+
+/// Fails one job while the others may still complete.
+pub fn Batch.fail(mut batch: Batch, index: u64, error: Error) { batch.outcomes[index] = .Err(error.clone()) }
+
+/// Sets the return value of one job, which is `null` otherwise.
+pub fn Batch.set_return_value<T: std.Json>(mut batch: Batch, index: u64, value: T) { batch.outcomes[index] = .Ok(json(value)) }
+
+/// Processes jobs in batches until [[Worker.stop]], or until the surrounding
+/// task is cancelled. [[WorkerOptions.concurrency]] is how many batches run at
+/// once.
+///
+/// When the processor ends well, all jobs complete except for those marked with
+/// [[Batch.fail]]. When it fails, all of them do, as if each had failed on its
+/// own. [[Worker.cancel]] for one of the jobs cancels the whole batch.
+///
+/// ```blood
+/// worker.run_batches(BatchOptions { size: 50, min_size: 10, timeout_ms: 1_000 }) { mut batch, _ =>
+///     for i in 0..batch.jobs.len() {
+///         if (try deliver(batch.jobs[i])) is .Err(e) { batch.fail(i, e.clone()) }
+///     }
+///     .Ok(())
+/// }?
+/// ```
+pub fn Worker.run_batches(worker: Worker, options: BatchOptions, processor: (mut Batch, JobContext) -> Result<(), Error>) needs { Redis, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } fails { Error } {
+    worker.run_batches_with(options, processor, { request => .Some(request.delay_ms) })?
+}
+
+/// [[Worker.run_batches]] with a strategy for [[Backoff.Custom]], like
+/// [[Worker.run_with]].
+pub fn Worker.run_batches_with(
+    worker: Worker,
+    options: BatchOptions,
+    processor: (mut Batch, JobContext) -> Result<(), Error>,
+    backoff: (BackoffRequest) -> Option<u64>,
+) needs { Redis, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } fails { Error } {
+    if options.size == 0 { fail .InvalidConfig("Batch size must be at least 1") }
+    if options.min_size > options.size { fail .InvalidConfig("Batch min_size must not exceed size") }
+    run_slots(worker, .Some(options), { mut _job, _ => .Ok(.Null) }, processor, backoff)?
+}
+
+/// Like [[drive]], for a batch.
+priv fn drive_batches(worker: Worker, options: BatchOptions, batches: std.sync.Channel<Vec<Job>>, failures: u64) -> u64 needs { Redis, std.tasks.Tasks, std.sys.Clock } {
+    if !may_take(worker) { return failures }
+    let since = worker.short_since_ms.load(.SeqCst)
+    let wanted = Wanted {
+        count: options.size
+        min_size: std.num.max(options.min_size, 1)
+        timeout_ms: options.timeout_ms
+        group_affinity: options.group_affinity
+        overdue: options.timeout_ms > 0 && since > 0 && now_ms() >= since + options.timeout_ms
+    }
+    let _ = worker.busy.fetch_add(1, .SeqCst)
+    match try take_batch(worker.connection, worker.keys, new_claim(worker), wanted) {
+        .Ok(fetched) => {
+            let waiting_since = if !fetched.is_short { 0 } else if since > 0 { since } else { now_ms() }
+            worker.short_since_ms.store(waiting_since, .SeqCst)
+            if !fetched.jobs.is_empty() {
+                let _ = batches.send(fetched.jobs.clone())
+                return 0
+            }
+            let _ = worker.busy.fetch_sub(1, .SeqCst)
+            if fetched.is_short { wait_to_fill(worker, options, fetched.otherwise) } else { wait_after(worker, fetched.otherwise) }
+            0
+        }
+        .Err(e) => {
+            let _ = worker.busy.fetch_sub(1, .SeqCst)
+            recover(worker, e, failures)
+        }
+    }
+}
+
+/// Waits for more jobs, for a group or a delayed job, or for the timeout.
+priv fn wait_to_fill(worker: Worker, options: BatchOptions, otherwise: Fetched) needs { Redis, std.tasks.Tasks, std.sys.Clock } {
+    let now = now_ms()
+    let until = now + worker.options.drain_delay_ms
+    if options.timeout_ms > 0 { until = std.num.min(until, worker.short_since_ms.load(.SeqCst) + options.timeout_ms) }
+    if otherwise is .DelayedUntil(due_ms) { until = std.num.min(until, due_ms) }
+    if until > now { wait_for_job(worker, until - now) }
+}
+
+/// Sees the jobs of a batch through.
+priv fn process_batch(
+    worker: Worker,
+    move taken: Vec<Job>,
+    processor: (mut Batch, JobContext) -> Result<(), Error>,
+    backoff: (BackoffRequest) -> Option<u64>,
+) needs { Redis, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+    let cancel = std.tasks.CancelSource.new()
+    defer cancel.close()
+    let ids = [job.id.clone() for job in taken]
+    for job in taken { enter(worker, job, cancel) }
+    let batch = Batch { jobs: [], outcomes: [] }
+    let unscheduled: Vec<Job> = []
+    for job in move taken {
+        if !continue_schedule(worker, job) { unscheduled.push(job.clone()) }
+        let reason = doomed(worker, job)
+        if reason.is_empty() {
+            batch.jobs.push(job)
+            batch.outcomes.push(.Ok(.Null))
+        } else {
+            let _ = handle_failure(worker, mut job, .Unrecoverable(reason), backoff, false)
+        }
+    }
+    if !batch.jobs.is_empty() {
+        let result = within(worker.options.ttl_ms, cancel.token()) { processor(mut batch, JobContext { worker, token: cancel.token() }) }
+        if result is .Err(e) {
+            for i in 0..batch.outcomes.len() {
+                if batch.outcomes[i].is_ok() { batch.fail(i, e) }
+            }
+        }
+    }
+    for job in unscheduled { let _ = continue_schedule(worker, job) }
+    // Otherwise the locks expire, and another worker picks the jobs up again.
+    if !worker.abandoning.load(.SeqCst) { finish_batch(worker, mut batch, backoff) }
+    for id in ids { leave(worker, id) }
+}
+
+priv fn finish_batch(worker: Worker, mut batch: Batch, backoff: (BackoffRequest) -> Option<u64>) needs { Redis, std.sys.Clock } {
+    let done: Vec<Job> = []
+    let values: Vec<str> = []
+    let failed: Vec<(Job, Error)> = []
+    for i in 0..batch.jobs.len() {
+        match batch.outcomes[i] {
+            .Ok(value) => {
+                done.push(batch.jobs[i].clone())
+                values.push(value.encode())
+            }
+            .Err(e) => failed.push((batch.jobs[i].clone(), e.clone())),
+        }
+    }
+    if !done.is_empty() {
+        match try complete_reliably(done, values) {
+            .Ok(results) => {
+                for i in 0..done.len() {
+                    match results[i] {
+                        .Ok(_) => emit(worker, .Completed { id: done[i].id.clone(), value: json_or_null(values[i]) }),
+                        // The job has children that are pending or have failed.
+                        .Err(.Failed(_)) | .Err(.Unrecoverable(_)) => {
+                            if results[i] is .Err(e) { failed.push((done[i].clone(), e.clone())) }
+                        }
+                        .Err(e) => emit(worker, .Error(e.clone())),
+                    }
+                }
+            }
+            .Err(e) => emit(worker, .Error(e)),
+        }
+    }
+    // Jobs that are put back go to the front, so the first one comes last.
+    while failed.try_pop() is .Some(entry) {
+        let (job, error) = entry
+        let _ = handle_failure(worker, mut job, error, backoff, false)
+    }
+}
+
+/// [[complete_jobs]], trying again if the connection broke underneath.
+priv fn complete_reliably(jobs: [Job], values: [str]) -> Vec<Result<(), Error>> needs { Redis, std.sys.Clock } fails { Error } {
+    match try complete_jobs(jobs, values) {
+        .Err(e) if is_connection_error(e) => [match result {
+            // The first attempt got through after all.
+            .Err(.JobLockMissing(_)) | .Err(.JobNotFound(_)) => .Ok(()),
+            other => other.clone(),
+        } for result in complete_jobs(jobs, values)?],
+        first => first?,
+    }
+}

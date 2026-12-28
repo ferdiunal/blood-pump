@@ -53,11 +53,11 @@ priv fn check_parked(reply: redis.Value, options: JobOptions) fails { Error } {
 @derive(Copy)
 priv struct Wanted {
     priv count: u64 = 1
-    /// Take grouped jobs from one group only.
-    priv single_group: bool = false
+    /// Zero unless they are for a batch.
     priv min_size: u64 = 0
     priv timeout_ms: u64 = 0
-    /// Take what there is, even if it is less than `min_size`.
+    priv group_affinity: bool = false
+    /// Take jobs without a group even if there are less than `min_size`.
     priv overdue: bool = false
 }
 
@@ -68,9 +68,7 @@ priv struct Admission {
     priv again_ms: u64 = 0
     /// Whether groups have jobs that may not start yet.
     priv has_waiting: bool = false
-    /// How many jobs without a group could start.
-    priv ready: u64 = 0
-    /// Whether those are too few.
+    /// Whether jobs without a group are waiting for a batch to fill.
     priv is_short: bool = false
 }
 
@@ -87,9 +85,9 @@ priv fn next_call(keys: Keys, claim: Claim, finished: str, wanted: Wanted, now: 
         .Uint(limits.rate_limit.max),
         .Uint(limits.rate_limit.duration_ms),
         .Uint(claim.limiter.max),
-        flag_arg(wanted.single_group),
         .Uint(wanted.min_size),
         .Uint(wanted.timeout_ms),
+        flag_arg(wanted.group_affinity),
         flag_arg(wanted.overdue),
     ])
 }
@@ -101,8 +99,7 @@ priv fn admission_from(reply: redis.Value) -> Admission {
         ids: reply_texts(parts[0])
         again_ms: reply_u64(parts[1])
         has_waiting: parts[2] == .Int(1)
-        ready: reply_u64(parts[3])
-        is_short: parts[4] == .Int(1)
+        is_short: parts[3] == .Int(1)
     }
 }
 

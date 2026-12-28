@@ -3,6 +3,9 @@
 /// Run `blood run tools/embed_lua.blood` from the repository root after
 /// changing anything under `lua/`. File names follow BullMQ's
 /// `<name>-<number of keys>.lua` convention.
+///
+/// A line `--@function NAME FILE` in a script makes another one callable from it,
+/// as `NAME(KEYS, ARGV)`.
 namespace embed_lua
 
 priv fn constant_name(name: str) -> str {
@@ -21,6 +24,27 @@ priv fn constant_name(name: str) -> str {
     out
 }
 
+/// Reads a script and the ones it calls.
+priv fn read_script(file: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.NotFound } {
+    let out: str = ""
+    let source = std.sys.Fs.read_text("lua/$file")?
+    while (try source.find("\n$MARK")) is .Ok(start) {
+        out.push(source[0..start + 1])
+        let rest = source[start + 1 + MARK.len()..source.len()].clone()
+        let end = rest.find("\n")?
+        let words = rest[0..end]
+        let space = words.find(" ")?
+        out.push("local function ${words[0..space]}(KEYS, ARGV)\n")
+        out.push(std.sys.Fs.read_text("lua/${words[space + 1..words.len()]}")?)
+        out.push("\nend")
+        source = rest[end..rest.len()].clone()
+    }
+    out.push(source)
+    out
+}
+
+priv const MARK: str = "--@function "
+
 pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.NotFound, std.Overflow } {
     let files: Vec<str> = []
     for entry in std.sys.Fs.list("lua")? {
@@ -34,7 +58,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.M
         let dash = stem.find("-")?
         let name = stem[0..dash].clone()
         let keys = std.num.parse_u64(stem[dash + 1..stem.len()])?
-        let source = std.sys.Fs.read_text("lua/$file")?
+        let source = read_script(file)?
         assert !source.contains("\"#")
         let sha = std.enc.hex_str(std.crypto.sha1(source))
         out.push("\npriv const SCRIPT_${constant_name(name)}: Script = Script {\n")

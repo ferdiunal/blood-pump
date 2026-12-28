@@ -94,6 +94,42 @@ priv fn take_job(connection: Connection, keys: Keys, claim: Claim) -> Fetched ne
     .Empty
 }
 
+/// The jobs of a batch, or why there are none.
+priv struct FetchedBatch {
+    priv jobs: Vec<Job> = []
+    priv otherwise: Fetched = .Empty
+    /// Whether jobs without a group are waiting for a batch to fill.
+    priv is_short: bool = false
+}
+
+/// Takes as many jobs as wanted, or as there are, in one step.
+priv fn take_batch(connection: Connection, keys: Keys, claim: Claim, wanted: Wanted) -> FetchedBatch needs { Redis, std.sys.Clock } fails { Error } {
+    let now = now_ms()
+    let take = take_call(keys, claim, now)
+    let next = next_call(keys, claim, "", wanted, now)
+    let all_keys = next.keys.clone()
+    all_keys.append_move(take.keys.clone())
+    let args: Vec<redis.Arg> = [take.args[2].clone()]
+    args.append_move(next.args.clone())
+    let replies = reply_items(run_script(connection, SCRIPT_TAKE_BATCH, all_keys, args)?)
+    let admission = admission_from(if replies.is_empty() { .Null } else { replies[0].clone() })
+    let jobs: Vec<Job> = []
+    let due_ms: u64 = 0
+    let limited_ms: u64 = 0
+    for i in 1..replies.len() {
+        let fetched = fetched_from(connection, keys, claim, replies[i])
+        match move fetched {
+            .Job(job) => jobs.push(job),
+            // Of no interest if there are jobs.
+            .RateLimited(left_ms) => limited_ms = left_ms,
+            .DelayedUntil(at_ms) => due_ms = at_ms,
+            _ => {}
+        }
+    }
+    let otherwise: Fetched = if limited_ms > 0 { .RateLimited(limited_ms) } else { hold_until(admission, due_ms) }
+    FetchedBatch { jobs, otherwise, is_short: admission.is_short }
+}
+
 /// Combines when a delayed job is due, or zero, with when a group is.
 priv fn hold_until(admission: Admission, due_ms: u64) -> Fetched {
     if admission.again_ms > 0 { return .DelayedUntil(if due_ms > 0 { std.num.min(due_ms, admission.again_ms) } else { admission.again_ms }) }
@@ -185,6 +221,29 @@ priv fn finish_job(job: Job, state: JobState, outcome: str, fields: redis.Arg, f
         if !((try may_run(next, admitted)) is .Ok(true)) { return .Empty }
     }
     fetched
+}
+
+/// Ends jobs as `.Completed` in one round trip. `values` are their JSON results.
+priv fn complete_jobs(jobs: [Job], values: [str]) -> Vec<Result<(), Error>> needs { Redis, std.sys.Clock } fails { Error } {
+    let now = now_ms()
+    let calls: Vec<ScriptCall> = []
+    // Where in the replies the jobs' own ones are.
+    let places: Vec<u64> = []
+    for i in 0..jobs.len() {
+        if is_grouped(jobs[i]) { calls.push(next_call(jobs[i].keys, jobs[i].claim, jobs[i].id, Wanted { count: 0 }, now)) }
+        places.push(calls.len())
+        calls.push(finish_call(jobs[i], .Completed, values[i], .Str(""), false, now))
+    }
+    let replies = run_scripts(jobs[0].connection, calls)?
+    let results: Vec<Result<(), Error>> = []
+    for i in 0..jobs.len() {
+        results.push(try {
+            if slot_reply(replies[places[i]])? is .Int(code) {
+                if code < 0 { fail finish_error(code, jobs[i].id) }
+            }
+        })
+    }
+    results
 }
 
 /// Queues a failed job for its next attempt without a delay.

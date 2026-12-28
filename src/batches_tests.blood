@@ -1,0 +1,284 @@
+namespace bullmq
+
+/// [[run_until]] for batches.
+priv fn run_batches_until(worker: Worker, count: u64, options: BatchOptions, processor: (mut Batch, JobContext) -> Result<(), Error>) -> Vec<WorkerEvent> needs { Redis, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+    scope {
+        let watch: std.tasks.Task<Vec<WorkerEvent>, std.tasks.NoError> = fork {
+            let events = collect_events(worker, count)
+            worker.stop()
+            events
+        }
+        assert (try worker.run_batches(options, processor)).is_ok()
+        watch.join_ok()
+    }
+}
+
+priv fn names_in(batch: Batch) -> str {
+    let line: str = ""
+    for job in batch.jobs {
+        if !line.is_empty() { line.push(" ") }
+        line.push(job.name)
+    }
+    line
+}
+
+/// The names of the jobs in each batch, separated by spaces.
+priv fn batch_names(worker: Worker, count: u64, options: BatchOptions) -> Vec<str> needs { Redis, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+    let names = std.sync.Mutex.new<Vec<str>>([])
+    let _ = run_batches_until(worker, count, options) { mut batch, _ =>
+        let line = names_in(batch)
+        names.with { mut names => names.push(line.clone()) }
+        .Ok(())
+    }
+    std.sync.Mutex.into_inner(move names)
+}
+
+priv fn add_named(queue: Queue, names: [str], group: str = "") needs { Redis, std.sys.Clock } fails { Error } {
+    for name in names { let _ = queue.add(name, 0u64, group: Group { id: group.clone() })? }
+}
+
+test "batches hold as many jobs as there are, up to their size" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        add_named(queue, ["a", "b", "c", "d", "e"])?
+        let _ = queue.add("urgent", 0u64, priority: 1)?
+        let _ = queue.add("late", 0u64, delay_ms: 60)?
+        let worker = test_worker(queue)?
+        defer worker.close()
+        assert batch_names(worker, 7, BatchOptions { size: 4 }) == ["a b c d", "e urgent", "late"].to_vec()
+        assert queue.counts()? == JobCounts { completed: 7 }
+    }
+}
+
+test "jobs of a batch fail alone or together" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        for name in ["a", "bad", "c"] { let _ = queue.add(name, 0u64, attempts: 3, backoff: .Fixed(50))? }
+        let worker = test_worker(queue)?
+        defer worker.close()
+        // Everything fails at first, then "c" does once more.
+        let events = run_batches_until(worker, 6, BatchOptions { size: 5 }) { mut batch, _ =>
+            let first = batch.jobs[0].attempts_made == 0
+            for i in 0..batch.jobs.len() {
+                let name = batch.jobs[i].name.clone()
+                batch.set_return_value(i, name)
+                if name == "bad" { batch.fail(i, .Unrecoverable("bad")) }
+                if name == "c" && batch.jobs[i].attempts_made < 2 { batch.fail(i, .Failed("again")) }
+            }
+            if first { .Err(.Failed("down")) } else { .Ok(()) }
+        }
+        for i in 0..3 { assert events[i] is .Failed { .. } }
+        let a = read_job(queue, "1")?
+        let bad = read_job(queue, "2")?
+        let c = read_job(queue, "3")?
+        assert a.return_value == json("a") && a.attempts_made == 2 && a.failed_reason == "down"
+        assert bad.failed_reason == "bad" && bad.attempts_made == 1 && bad.return_value == .Null
+        assert c.return_value == json("c") && c.attempts_made == 3 && c.failed_reason == "again"
+    }
+}
+
+test "a batch waits for enough jobs, but no longer than its timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        add_named(queue, ["a", "b"])?
+        let worker = test_worker(queue)?
+        defer worker.close()
+        let batches = std.sync.Mutex.new<Vec<(u64, u64)>>([])
+        let started = now_ms()
+        scope {
+            let run: std.tasks.Task<(), Error> = fork {
+                worker.run_batches(BatchOptions { size: 4, min_size: 3, timeout_ms: 400 }) { mut batch, _ =>
+                    batches.with { mut batches => batches.push((batch.jobs.len(), now_ms() - started)) }
+                    .Ok(())
+                }?
+            }
+            let _ = collect_events(worker, 2)
+            let second = now_ms() - started
+            assert (try add_named(queue, ["c", "d", "e"])).is_ok()
+            let _ = collect_events(worker, 3)
+            assert now_ms() - started < second + 350
+            worker.stop()
+            assert run.join().is_ok()
+        }
+        let batches = std.sync.Mutex.into_inner(move batches)
+        assert batches.len() == 2 && batches[0].0 == 2 && batches[0].1 >= 390 && batches[1].0 == 3
+    }
+}
+
+test "batches mix groups in turns, and do not wait for them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        add_named(queue, ["a1", "a2", "a3"], "a")?
+        add_named(queue, ["b1"], "b")?
+        add_named(queue, ["free"])?
+        let worker = test_worker(queue)?
+        defer worker.close()
+        assert batch_names(worker, 5, BatchOptions { size: 4, min_size: 3 }) == ["free a1 b1 a2", "a3"].to_vec()
+        assert queue.counts()? == JobCounts { completed: 5 } && queue.groups()?.is_empty()
+    }
+}
+
+test "with affinity, a batch never mixes groups" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        add_named(queue, ["a1", "a2", "a3", "a4"], "a")?
+        add_named(queue, ["b1", "b2"], "b")?
+        add_named(queue, ["x", "y"])?
+        let worker = test_worker(queue)?
+        defer worker.close()
+        let batches = batch_names(worker, 8, BatchOptions { size: 3, group_affinity: true })
+        assert batches == ["x y", "a1 a2 a3", "b1 b2", "a4"].to_vec()
+        assert queue.groups()?.is_empty()
+    }
+}
+
+test "with affinity, limits of a group cut its batches short" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        add_named(queue, ["a1", "a2", "a3"], "a")?
+        add_named(queue, ["b1", "b2", "b3"], "b")?
+        queue.set_group_rate_limit("b", RateLimit { max: 2, duration_ms: 100 })?
+        let worker = test_worker(queue, group: GroupLimits { concurrency: 2 })?
+        defer worker.close()
+        let batches = batch_names(worker, 6, BatchOptions { size: 5, group_affinity: true })
+        assert batches == ["a1 a2", "b1 b2", "a3", "b3"].to_vec()
+        assert queue.groups()?.is_empty()
+    }
+}
+
+test "with affinity, each group waits for enough jobs on its own" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        add_named(queue, ["a1"], "a")?
+        add_named(queue, ["b1", "b2", "b3"], "b")?
+        let worker = test_worker(queue)?
+        defer worker.close()
+        let names = std.sync.Mutex.new<Vec<str>>([])
+        scope {
+            let run: std.tasks.Task<(), Error> = fork {
+                worker.run_batches(BatchOptions { size: 4, min_size: 2, timeout_ms: 500, group_affinity: true }) { mut batch, _ =>
+                    let line = names_in(batch)
+                    names.with { mut names => names.push(line.clone()) }
+                    .Ok(())
+                }?
+            }
+            let _ = collect_events(worker, 3)
+            let _ = std.tasks.sleep(std.time.millis(50)) ?? ()
+            let info = try queue.group("a")
+            assert info is .Ok(GroupInfo { status: .Gathering, waiting: 1, .. })
+            // Completes the batch before its time.
+            assert (try add_named(queue, ["a2"], "a")).is_ok()
+            let started = now_ms()
+            let _ = collect_events(worker, 2)
+            assert now_ms() - started < 300
+            // One job without a group waits by itself, as does another group.
+            assert (try add_named(queue, ["c1"], "c")).is_ok() && (try add_named(queue, ["x"])).is_ok()
+            let _ = collect_events(worker, 2)
+            assert now_ms() - started >= 490
+            worker.stop()
+            assert run.join().is_ok()
+        }
+        let names = std.sync.Mutex.into_inner(move names)
+        assert names.len() == 4 && names[0] == "b1 b2 b3" && names[1] == "a1 a2"
+        assert names.contains("c1") && names.contains("x")
+    }
+}
+
+test "a rate limited batch is put back in order" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        add_named(queue, ["a1", "a2"], "a")?
+        add_named(queue, ["x", "y"])?
+        let worker = test_worker(queue)?
+        defer worker.close()
+        let names = std.sync.Mutex.new<Vec<str>>([])
+        let _ = run_batches_until(worker, 4, BatchOptions { size: 2, group_affinity: true }) { mut batch, _ =>
+            let line = names_in(batch)
+            let seen = names.with { mut names =>
+                let seen = names.any({ name => name == line })
+                names.push(line.clone())
+                seen
+            }
+            if seen { return .Ok(()) }
+            if line == "x y" { .Err(.RateLimited { delay_ms: 50 }) } else { .Err(.GroupRateLimited { delay_ms: 50 }) }
+        }
+        let names = std.sync.Mutex.into_inner(move names)
+        assert names == ["x y", "x y", "a1 a2", "a1 a2"].to_vec()
+        assert queue.counts()? == JobCounts { completed: 4 } && queue.groups()?.is_empty()
+    }
+}
+
+test "jobs that must fail are kept out of batches" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        add_named(queue, ["a", "b", "c"])?
+        let key = queue.keys.job("2")
+        let _ = Redis.run(queue.connection, key.clone(), [.Str("HSET"), .Str(key), .Str("defa"), .Str("child failed")])?
+        let worker = test_worker(queue)?
+        defer worker.close()
+        assert batch_names(worker, 3, BatchOptions {}) == ["a c"].to_vec()
+        assert read_job(queue, "2")?.failed_reason == "child failed"
+    }
+}
+
+test "a job in a batch cannot complete before its children" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        add_named(queue, ["parent", "other"])?
+        let worker = test_worker(queue)?
+        defer worker.close()
+        let _ = run_batches_until(worker, 2, BatchOptions {}) { mut batch, _ =>
+            let parent = Parent { id: batch.jobs[0].id.clone(), queue: queue.name.clone() }
+            match try queue.add("child", 0u64, parent: parent, delay_ms: 60_000) {
+                .Ok(_) => .Ok(()),
+                .Err(e) => .Err(e),
+            }
+        }
+        assert read_job(queue, "1")?.failed_reason.contains("pending dependencies")
+        assert queue.counts()? == JobCounts { completed: 1, failed: 1, delayed: 1 }
+    }
+}
+
+test "a batch can be cancelled and has a time limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        add_named(queue, ["a", "b", "c", "d"])?
+        let worker = test_worker(queue, ttl_ms: 80)?
+        defer worker.close()
+        let started = now_ms()
+        let events = run_batches_until(worker, 4, BatchOptions { size: 2 }) { mut batch, ctx =>
+            if batch.jobs[0].name == "a" {
+                if worker.active_count() != 2 || !worker.cancel("2") { return .Err(.Failed("not running")) }
+                if ctx.token.wait_timeout(30_000_000_000) { return .Err(.Unrecoverable("cancelled")) }
+            }
+            let _ = std.tasks.sleep(std.time.seconds(30)) ?? ()
+            .Ok(())
+        }
+        assert now_ms() - started < 5_000 && events.len() == 4 && worker.active_count() == 0
+        for id in ["1", "2"] { assert read_job(queue, id)?.failed_reason == "cancelled" }
+        for id in ["3", "4"] { assert read_job(queue, id)?.failed_reason == "job took longer than 80 ms" }
+    }
+}
+
+test "batch options are checked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue)?
+        defer worker.close()
+        for options in [BatchOptions { size: 0, min_size: 0 }, BatchOptions { size: 2, min_size: 3 }] {
+            assert (try worker.run_batches(options) { mut _batch, _ => .Ok(()) }) is .Err(.InvalidConfig(_))
+        }
+    }
+}

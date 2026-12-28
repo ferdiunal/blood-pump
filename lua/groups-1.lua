@@ -22,6 +22,7 @@ local rcall = redis.call
 local prefix = KEYS[1]
 local waitKey = prefix .. "wait"
 local activeKey = prefix .. "active"
+local delayedKey = prefix .. "delayed"
 local markerKey = prefix .. "marker"
 local own = prefix .. "blood:"
 local rotationKey = own .. "rotation"
@@ -118,6 +119,43 @@ local function releaseOwn(jobId, token)
   if not lock or lock == token then release(jobId) end
 end
 
+-- Moves delayed jobs that are due to their group. BullMQ's scripts would put
+-- them in the wait list.
+local function promote(now)
+  for _, jobId in ipairs(rcall("ZRANGEBYSCORE", delayedKey, 0, (now + 1) * 0x1000 - 1, "LIMIT", 0, 1000)) do
+    local group, priority = groupOf(jobId)
+    if group then
+      rcall("ZREM", delayedKey, jobId)
+      rcall("HSET", prefix .. jobId, "delay", 0)
+      enqueue(group, priority, jobId, false)
+      emit("event", "waiting", "jobId", jobId, "prev", "delayed")
+    end
+  end
+end
+
+-- Looks at the next jobs in the wait list, up to `limit`, and sends those that
+-- belong in a group there. Returns how many remain, how many of them in a row
+-- have the same group as the first, and which one that is ('' for none).
+local function sweep(limit)
+  local misplaced, kept, run, first = {}, 0, 0, ""
+  while kept < limit and #misplaced < 1000 do
+    local jobId = rcall("LINDEX", waitKey, -1 - kept)
+    if not jobId then break end
+    local group, priority = groupOf(jobId)
+    if group and rcall("HEXISTS", admittedKey, jobId) == 0 then
+      rcall("LREM", waitKey, -1, jobId)
+      misplaced[#misplaced + 1] = {group, priority, jobId}
+    else
+      if kept == 0 then first = group or "" end
+      if run == kept and (group or "") == first then run = run + 1 end
+      kept = kept + 1
+    end
+  end
+  -- Each goes before the last one, so the first one must come last.
+  for i = #misplaced, 1, -1 do enqueue(misplaced[i][1], misplaced[i][2], misplaced[i][3], true) end
+  return kept, run, first
+end
+
 -- How many more jobs of the group may start. If none, it is put aside.
 local function room(group, wanted, now, concurrency, max)
   local own_concurrency = tonumber(rcall("HGET", concurrencyKey, group)) or concurrency
@@ -199,14 +237,17 @@ end
 --   concurrency    per group, or 0
 --   max, duration  rate limit per group, or 0
 --   queueMax       the worker's rate limit for the queue, or 0
---   single         '1' to admit jobs of one group only
---   least, timeout the smallest batch to admit, and how long to wait for it
---   overdue        '1' to take a smaller batch of ungrouped jobs
+--   least          0 for a single job, otherwise the smallest batch to take
+--   timeout        how long jobs wait at most for such a batch to fill, or 0
+--   single         '1' if all jobs of a batch must have the same group, or none.
+--                  Without that, `least` is only for jobs without a group.
+--   overdue        '1' if jobs without a group have waited that long
 -- Returns the ids admitted, when to try again (0 for unknown), whether groups
--- have jobs that may not start yet, how many ungrouped jobs are ready, and 1 if
--- those are fewer than wanted.
-function operations.next(jobId, token, wanted, now, concurrency, max, duration, queueMax, single, least, timeout, overdue)
+-- have jobs that may not start yet, 1 if there are jobs without a group but too
+-- few, and how many jobs a batch may take from the wait list.
+function operations.next(jobId, token, wanted, now, concurrency, max, duration, queueMax, least, timeout, single, overdue)
   wanted, now, max, least = tonumber(wanted), tonumber(now), tonumber(max), tonumber(least)
+  single = single == "1"
   local running = rcall("LLEN", activeKey)
   if jobId ~= "" then
     releaseOwn(jobId, token)
@@ -224,22 +265,37 @@ function operations.next(jobId, token, wanted, now, concurrency, max, duration, 
   if wanted <= 0 then return {{}, 0, 0, 0, 0} end
 
   -- Jobs without a group go first.
-  local ready = rcall("LLEN", waitKey) + rcall("ZCARD", prefix .. "prioritized") +
-    rcall("ZCOUNT", prefix .. "delayed", 0, (now + 1) * 0x1000 - 1)
-  local short = ready > 0 and ready < least and overdue ~= "1"
-  if ready >= wanted or (ready > 0 and single == "1" and not short) then
-    return {{}, 0, 0, ready, 0}
+  promote(now)
+  local ready = rcall("ZCARD", prefix .. "prioritized") + rcall("ZCOUNT", delayedKey, 0, (now + 1) * 0x1000 - 1)
+  if least == 0 then
+    ready = ready + rcall("LLEN", waitKey)
+  else
+    local kept, run, group = sweep(math.max(wanted, least))
+    -- Jobs that were admitted before, but not taken.
+    if single and group ~= "" then return {{}, 0, 0, 0, math.min(wanted, run)} end
+    if single and run < kept then
+      ready = run
+    elseif kept < rcall("LLEN", waitKey) then
+      ready = kept
+    else
+      ready = ready + kept
+    end
   end
-  if not short or single ~= "1" then wanted = wanted - ready end
+  local short = ready > 0 and ready < least and overdue ~= "1"
+  if not short and (ready >= wanted or (ready > 0 and single)) then
+    return {{}, 0, 0, 0, math.min(wanted, ready)}
+  end
+  if not (short and single) then wanted = wanted - ready end
 
   returnToRotation(limitedKey, now)
   returnToRotation(gatheringKey, now)
+  local gathers = single and least > 1
   local admitted = {}
   while wanted > 0 do
     local group = rcall("ZRANGE", rotationKey, 0, 0)[1]
     if group then
       rcall("ZREM", rotationKey, group)
-    elseif least <= 1 then
+    elseif not gathers then
       -- Only workers that want full batches wait for them.
       group = rcall("ZRANGE", gatheringKey, 0, 0)[1]
       if group then rcall("ZREM", gatheringKey, group) end
@@ -252,11 +308,11 @@ function operations.next(jobId, token, wanted, now, concurrency, max, duration, 
       groupMax, groupDuration = tonumber(string.sub(limit, 1, colon - 1)), string.sub(limit, colon + 1)
     end
     local size = rcall("ZCARD", jobsKey(group))
-    local due = single == "1" and size < least and (gatheredBy(group, tonumber(timeout)) or math.huge) or 0
+    local due = gathers and size < least and (gatheredBy(group, tonumber(timeout)) or math.huge) or 0
     if size > 0 and due > now then
       rcall("ZADD", gatheringKey, due == math.huge and "+inf" or due, group)
     elseif size > 0 then
-      local count = room(group, single == "1" and math.min(wanted, size) or 1, now, tonumber(concurrency), groupMax)
+      local count = room(group, single and math.min(wanted, size) or 1, now, tonumber(concurrency), groupMax)
       if count > 0 then
         for _, id in ipairs(rcall("ZRANGE", jobsKey(group), 0, count - 1)) do
           rcall("ZREM", jobsKey(group), id)
@@ -272,17 +328,26 @@ function operations.next(jobId, token, wanted, now, concurrency, max, duration, 
           end
         end
         rotate(group)
-        if single == "1" and #admitted > 0 then break end
+        if single and #admitted > 0 then break end
       end
     end
   end
-  -- Workers take from the end of the wait list.
-  for i = #admitted, 1, -1 do rcall("RPUSH", waitKey, admitted[i]) end
+  -- Workers take from the end of the wait list. Whatever a batch that must not
+  -- mix groups has left there stays behind.
+  if single then
+    for i = #admitted, 1, -1 do rcall("RPUSH", waitKey, admitted[i]) end
+  else
+    for _, id in ipairs(admitted) do rcall("LPUSH", waitKey, id) end
+  end
 
+  -- Unless they need their own batch, groups make up for the missing jobs.
+  if not single and #admitted > 0 then short = false end
+  local take = short and #admitted or ready + #admitted
   local limitedUntil, gatheringUntil = earliest(limitedKey), earliest(gatheringKey)
   local again = math.min(limitedUntil or math.huge, gatheringUntil or math.huge)
+  if short then again = math.min(again, math.floor((earliest(delayedKey) or math.huge) / 0x1000)) end
   local waiting = rcall("EXISTS", rotationKey, maxedKey, limitedKey, gatheringKey) > 0
-  return {admitted, again == math.huge and 0 or again, waiting and 1 or 0, ready, short and 1 or 0}
+  return {admitted, again == math.huge and 0 or again, waiting and 1 or 0, short and 1 or 0, take}
 end
 
 -- Ends the admission of a job if a script before has ended its active state,
@@ -469,4 +534,5 @@ function operations.repair()
   return released
 end
 
-return operations[ARGV[1]](unpack(ARGV, 2))
+local operation = operations[ARGV[1]]
+return operation(unpack(ARGV, 2))
