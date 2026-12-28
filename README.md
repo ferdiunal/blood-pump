@@ -67,6 +67,16 @@ worker.run() { mut job, ctx =>
 
 `run` returns after another task has called `worker.stop()`. Returning `.Err(.Unrecoverable(…))` fails a job without further attempts.
 
+Or take jobs one by one, without `run`. The lock token lets another request or process end the job later:
+
+```blood
+let job = worker.next_job()?.get()?
+let token = job.lock_token()
+// … later, with any worker of the queue:
+let held = worker.held_job(job.id, token)?.get()?
+held.move_to_completed("done")?
+```
+
 Run children before their parent, possibly in other queues:
 
 ```blood
@@ -195,8 +205,10 @@ Redis runs one command at a time, so a busy queue is as fast as Redis gets throu
 
 - **At least once:** a job whose worker dies, or cannot renew its lock, runs again. Make processors safe to repeat.
 - **Clusters:** all keys of a queue must be on one node. Use a prefix with a hash tag, such as `prefix: "{bull}"`, for queues, workers, flows and events alike.
-- **TLS:** version 1.3 only and without client certificates. Blood's TLS has not been audited. Stopping an idle worker takes up to a second over TLS.
+- **TLS:** version 1.3 only and without client certificates, which Blood's TLS package does not have. Blood's TLS has not been audited. Stopping an idle worker takes up to a second over TLS.
 - **Sentinel** is not supported.
+- **Defaults:** a job cannot set an option back to zero that its queue gives a default for, such as a delay of 0 where the default is 5 seconds. Zero means "not set".
+- **Lost connections:** a worker waits for Redis and goes on. Elsewhere, a command on a connection that broke fails, and the caller decides whether to repeat it. A connection left alone for 5 seconds is tested before use.
 - **Cron time zones** are read from the system's time zone database, which small container images may lack. UTC, the default, needs none.
 
 ## Develop

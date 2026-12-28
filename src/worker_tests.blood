@@ -194,7 +194,12 @@ test "a job can put itself off or go back to waiting" {
                 return .Err(.Delayed)
             }
             if job.attempts_started == 2 {
-                try { job.move_to_wait()? } catch { e => return .Err(e) }
+                // No rate limit holds jobs back.
+                match try job.move_to_wait() {
+                    .Ok(0) => {}
+                    .Ok(_) => return .Err(.Failed("a limit")),
+                    .Err(e) => return .Err(e.clone()),
+                }
                 return .Err(.Waiting)
             }
             .Ok(json(job.attempts_started))
@@ -415,6 +420,45 @@ test "jobs can be taken and finished by hand" {
         assert (try second.move_to_completed(1u64)) is .Err(.JobLockMissing(_))
         assert read_job(queue, second.id)?.failed_reason == "nope"
         assert queue.counts()? == JobCounts { completed: 1, failed: 1 }
+    }
+}
+
+test "a job taken by hand can be ended elsewhere by its lock token" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue, drain_delay_ms: 50)?
+        defer worker.close()
+        let other = test_worker(queue, remove_on_complete: .KeepLast(1))?
+        defer other.close()
+        let _ = queue.add("a", 0u64)?
+        let _ = queue.add("b", 0u64)?
+        let _ = queue.add("c", 0u64)?
+        let .Some(first) = worker.next_job("mine")? else { fail Error.JobNotFound("1") }
+        assert first.lock_token() == "mine" && read_job(queue, first.id)?.lock_token() == ""
+        let .Some(second) = worker.next_job()? else { fail Error.JobNotFound("2") }
+        assert !second.lock_token().is_empty() && second.lock_token() != "mine"
+
+        // A job that was only read holds no lock.
+        assert (try read_job(queue, first.id)?.extend_lock(60_000)) is .Err(.JobLockMissing(_))
+        assert other.held_job(first.id, "not mine")? is .None && other.held_job(first.id, "")? is .None
+        assert other.held_job("none", "mine")? is .None
+        let .Some(held) = other.held_job(first.id, "mine")? else { fail Error.JobNotFound("held") }
+        held.extend_lock(60_000)?
+        held.move_to_completed("done")?
+        let .Some(again) = other.held_job(second.id, second.lock_token())? else { fail Error.JobNotFound("again") }
+        again.move_to_completed("too")?
+        // The worker that ends a job decides how many are kept.
+        assert queue.job(first.id)? is .None && read_job(queue, second.id)?.return_value == .Str("too")
+        assert other.held_job(second.id, second.lock_token())? is .None
+        assert queue.counts()? == JobCounts { waiting: 1, completed: 1 }
+
+        // A job given back tells how long the rate limit lasts.
+        let .Some(third) = worker.next_job()? else { fail Error.JobNotFound("3") }
+        set_rate_limit(worker.connection, worker.keys, 5_000)?
+        let wait_ms = third.move_to_wait()?
+        assert wait_ms > 4_000 && wait_ms <= 5_000
+        assert queue.counts()? == JobCounts { waiting: 1, completed: 1 }
     }
 }
 

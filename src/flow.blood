@@ -59,6 +59,14 @@ pub fn FlowProducer.open(options: FlowProducerOptions = FlowProducerOptions {}) 
     FlowProducer { prefix: options.prefix.clone(), defaults: options.defaults.clone(), connection: Redis.open(options.connection)? }
 }
 
+/// [[FlowProducer.open]] over an existing connection, such as a queue's. Close
+/// the connection once, through whichever of its users is the last.
+/// [[FlowProducerOptions.connection]] is not used.
+pub fn FlowProducer.on(connection: Connection, options: FlowProducerOptions = FlowProducerOptions {}) -> FlowProducer fails { Error } {
+    check_prefix(options.prefix)?
+    FlowProducer { prefix: options.prefix.clone(), defaults: options.defaults.clone(), connection }
+}
+
 pub fn FlowProducer.close(flows: FlowProducer) needs { Redis } { Redis.close(flows.connection) }
 
 /// Adds a flow in one transaction.

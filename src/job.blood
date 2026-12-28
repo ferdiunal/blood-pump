@@ -350,6 +350,10 @@ pub fn Job.remove_without_children(job: Job) -> bool needs { Redis } fails { Err
     remove_job(job.connection, job.keys, job.id, false)?
 }
 
+/// The value of the lock that the worker processing this job holds, or `""`
+/// for a job that was only read. See [[Worker.held_job]].
+pub fn Job.lock_token(job: Job) -> str { job.claim.token.clone() }
+
 /// Keeps a job taken with [[Worker.next_job]] from being considered stalled for
 /// another `duration_ms`.
 pub fn Job.extend_lock(job: Job, duration_ms: u64) needs { Redis } fails { Error } {

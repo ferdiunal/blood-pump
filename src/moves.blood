@@ -324,8 +324,12 @@ pub fn Job.move_to_delayed(mut job: Job, delay_ms: u64) needs { Redis, std.sys.C
 
 /// Gives the job being processed back to the queue without using up an attempt.
 /// The processor must then fail with [[Error.Waiting]].
-pub fn Job.move_to_wait(job: Job) needs { Redis } fails { Error } {
+///
+/// Returns for how many milliseconds the queue's rate limit still holds jobs
+/// back, which is 0 if it does not.
+pub fn Job.move_to_wait(job: Job) -> u64 needs { Redis } fails { Error } {
     let keys = keys_of(job.keys, ["active", "wait", "stalled", "paused", "meta", "limiter", "prioritized", "marker", "events"])
     let reply = run_leaving(job, SCRIPT_MOVE_JOB_FROM_ACTIVE_TO_WAIT, keys, [text_arg(job.id), text_arg(job.claim.token), .Str(job.key())], .Some(true))?
     check_reply(reply, job.id, "active")?
+    reply_u64(reply)
 }

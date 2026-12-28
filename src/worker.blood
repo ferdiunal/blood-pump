@@ -630,7 +630,7 @@ priv fn requeue_limited(worker: Worker, job: Job, delay_ms: u64) needs { Redis, 
         worker.limited_until_ms.store(now_ms() + delay_ms, .SeqCst)
         set_rate_limit(worker.connection, worker.keys, delay_ms)?
     }
-    job.move_to_wait()?
+    let _ = job.move_to_wait()?
 }
 
 /// The delay before the next attempt, or `.None` if this was the last.
@@ -816,23 +816,48 @@ pub fn Worker.next_event(worker: Worker) -> Option<WorkerEvent> { (try worker.ev
 /// The caller must end it with [[Job.move_to_completed]] or
 /// [[Job.move_to_failed]], and call [[Job.extend_lock]] if that takes longer
 /// than [[WorkerOptions.lock_ms]].
-pub fn Worker.next_job(worker: Worker) -> Option<Job> needs { Redis, std.tasks.Tasks, std.sys.Clock } fails { Error } {
-    let first = worker.try_next_job()?
+///
+/// The job's lock gets the value `token`, or one made up here if that is
+/// empty. Whoever knows it can end the job from elsewhere: see
+/// [[Worker.held_job]].
+pub fn Worker.next_job(worker: Worker, token: str = "") -> Option<Job> needs { Redis, std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let first = worker.try_next_job(token)?
     if first is .Some(_) || worker.is_paused() { return first }
     if pop_marker(worker, worker.options.drain_delay_ms)?.is_null() { return .None }
-    worker.try_next_job()?
+    worker.try_next_job(token)?
 }
 
 /// [[Worker.next_job]] without waiting.
-pub fn Worker.try_next_job(worker: Worker) -> Option<Job> needs { Redis, std.sys.Clock } fails { Error } {
+pub fn Worker.try_next_job(worker: Worker, token: str = "") -> Option<Job> needs { Redis, std.sys.Clock } fails { Error } {
     if worker.is_paused() { return .None }
-    match take_job(worker.connection, worker.keys, new_claim(worker))? {
+    match take_job(worker.connection, worker.keys, claim_with(worker, token))? {
         .Job(job) => {
             emit(worker, .Active { id: job.id.clone() })
             .Some(job)
         }
         _ => .None,
     }
+}
+
+/// Returns the active job `id` if its lock has the value `token`, to end it or
+/// to extend its lock.
+///
+/// This is for a job that was taken with [[Worker.next_job]] elsewhere, such
+/// as in an earlier request or by another process: keep its id and
+/// [[Job.lock_token]], and come back for it with any worker of the queue.
+pub fn Worker.held_job(worker: Worker, id: str, token: str) -> Option<Job> needs { Redis } fails { Error } {
+    if token.is_empty() { return .None }
+    let lock = "${worker.keys.job(id)}:lock"
+    if reply_text(Redis.run(worker.connection, lock, [.Str("GET"), text_arg(lock)])?) != .Some(token.clone()) { return .None }
+    let .Some(job) = fetch_job(worker.connection, worker.keys, id)? else { return .None }
+    job.claim = claim_with(worker, token)
+    .Some(job)
+}
+
+priv fn claim_with(worker: Worker, token: str) -> Claim {
+    let claim = new_claim(worker)
+    if !token.is_empty() { claim.token = token.clone() }
+    claim
 }
 
 /// [[Job.update_progress]], also reported as [[WorkerEvent.Progress]].

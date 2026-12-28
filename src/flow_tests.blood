@@ -113,7 +113,7 @@ test "queue defaults apply to the jobs of a flow" {
         defer destroy(queue)
         let defaults: Map<str, JobOptions> = Map.new()
         defaults.insert(queue.name.clone(), JobOptions { attempts: 4 })
-        let flows = test_flows(defaults: defaults)?
+        let flows = test_flows(defaults: defaults.clone())?
         defer flows.close()
         let flow = flows.add(FlowJob {
             name: "p"
@@ -122,6 +122,11 @@ test "queue defaults apply to the jobs of a flow" {
         })?
         assert read_job(queue, flow.job.id)?.options.attempts == 4
         assert read_job(queue, flow.children[0].job.id)?.options.attempts == 2
+
+        // A producer can share a connection, such as the queue's.
+        let shared = FlowProducer.on(queue.connection, prefix: TEST_PREFIX, defaults: defaults)?
+        let alone = shared.add(leaf(queue, "alone"))?
+        assert read_job(queue, alone.job.id)?.options.attempts == 4 && queue.counts()?.waiting == 2
     }
 }
 
