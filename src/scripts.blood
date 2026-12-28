@@ -54,8 +54,14 @@ priv struct ScriptCall {
 
 /// Runs scripts in one transaction, whose replies may be errors one by one.
 priv fn run_scripts(connection: Connection, calls: [ScriptCall]) -> Vec<Result<redis.Value, redis.ServerError>> needs { Redis } fails { Error } {
+    run_calls(connection, calls, true)?
+}
+
+/// Runs scripts in one round trip: as a transaction if `atomic`, and otherwise
+/// each on its own, so that others may run in between.
+priv fn run_calls(connection: Connection, calls: [ScriptCall], atomic: bool) -> Vec<Result<redis.Value, redis.ServerError>> needs { Redis } fails { Error } {
     let key = calls[0].keys[0].clone()
-    let replies = Redis.run_all(connection, key, [script_command(call.script, call.keys, call.args.clone()) for call in calls], true)?
+    let replies = Redis.run_all(connection, key, [script_command(call.script, call.keys, call.args.clone()) for call in calls], atomic)?
     let missing: Vec<u64> = []
     for i in 0..replies.len() {
         if replies[i] is .Err(e) {
@@ -64,7 +70,7 @@ priv fn run_scripts(connection: Connection, calls: [ScriptCall]) -> Vec<Result<r
     }
     if missing.is_empty() { return replies }
     load_scripts(connection, key, [call.script.clone() for call in calls])?
-    let again = Redis.run_all(connection, key, [script_command(calls[i].script, calls[i].keys, calls[i].args.clone()) for i in missing], true)?
+    let again = Redis.run_all(connection, key, [script_command(calls[i].script, calls[i].keys, calls[i].args.clone()) for i in missing], atomic)?
     for i in 0..missing.len() { replies[missing[i]] = again[i].clone() }
     replies
 }

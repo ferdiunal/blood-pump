@@ -212,6 +212,11 @@ priv fn finish_job(job: Job, state: JobState, outcome: str, fields: redis.Arg, f
     } else {
         run_script(job.connection, call.script, call.keys, call.args)?
     }
+    fetched_after(job, reply, admitted)?
+}
+
+/// Reads the reply to ending `job`: the job taken along, or why there is none.
+priv fn fetched_after(job: Job, reply: redis.Value, admitted: [str]) -> Fetched needs { Redis, std.sys.Clock } fails { Error } {
     if reply is .Int(code) {
         if code < 0 { fail finish_error(code, job.id) }
     }
@@ -221,6 +226,21 @@ priv fn finish_job(job: Job, state: JobState, outcome: str, fields: redis.Arg, f
         if !((try may_run(next, admitted)) is .Ok(true)) { return .Empty }
     }
     fetched
+}
+
+/// The active jobs locked with the claim's token. A worker holds them without
+/// knowing if the reply to taking them got lost.
+priv fn held_jobs(connection: Connection, keys: Keys, claim: Claim) -> Vec<Job> needs { Redis } fails { Error } {
+    let items = reply_items(run_script(connection, SCRIPT_HELD_JOBS, [keys.key("active")], [.Str(key_prefix(keys)), text_arg(claim.token)])?)
+    let jobs: Vec<Job> = []
+    let i: u64 = 0
+    while i + 1 < items.len() {
+        let job = job_from_hash(connection, keys, reply_text(items[i]) ?? "", reply_hash(items[i + 1]))
+        job.claim = claim.clone()
+        jobs.push(job)
+        i += 2
+    }
+    jobs
 }
 
 /// Ends jobs as `.Completed` in one round trip. `values` are their JSON results.

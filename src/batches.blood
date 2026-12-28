@@ -65,7 +65,7 @@ pub fn Worker.run_batches_with(
 }
 
 /// Like [[drive]], for a batch.
-priv fn drive_batches(worker: Worker, options: BatchOptions, batches: std.sync.Channel<Vec<Job>>, failures: u64) -> u64 needs { Redis, std.tasks.Tasks, std.sys.Clock } {
+priv fn drive_batches(worker: Worker, options: BatchOptions, failures: u64) -> u64 needs { Redis, std.tasks.Tasks, std.sys.Clock } {
     if !may_take(worker) { return failures }
     let since = worker.short_since_ms.load(.SeqCst)
     let wanted = Wanted {
@@ -75,13 +75,15 @@ priv fn drive_batches(worker: Worker, options: BatchOptions, batches: std.sync.C
         group_affinity: options.group_affinity
         overdue: options.timeout_ms > 0 && since > 0 && now_ms() >= since + options.timeout_ms
     }
+    take_held(worker, true)
+    let claim = new_claim(worker)
     let _ = worker.busy.fetch_add(1, .SeqCst)
-    match try take_batch(worker.connection, worker.keys, new_claim(worker), wanted) {
+    match try take_batch(worker.connection, worker.keys, claim, wanted) {
         .Ok(fetched) => {
             let waiting_since = if !fetched.is_short { 0 } else if since > 0 { since } else { now_ms() }
             worker.short_since_ms.store(waiting_since, .SeqCst)
             if !fetched.jobs.is_empty() {
-                let _ = batches.send(fetched.jobs.clone())
+                hand_out(worker, fetched.jobs.clone())
                 return 0
             }
             let _ = worker.busy.fetch_sub(1, .SeqCst)
@@ -90,6 +92,7 @@ priv fn drive_batches(worker: Worker, options: BatchOptions, batches: std.sync.C
         }
         .Err(e) => {
             let _ = worker.busy.fetch_sub(1, .SeqCst)
+            doubt(worker, claim, e)
             recover(worker, e, failures)
         }
     }
@@ -124,7 +127,7 @@ priv fn process_batch(
             batch.jobs.push(job)
             batch.outcomes.push(.Ok(.Null))
         } else {
-            let _ = handle_failure(worker, mut job, .Unrecoverable(reason), backoff, false)
+            let _ = handle_failure(worker, move job, .Unrecoverable(reason), backoff, false)
         }
     }
     if !batch.jobs.is_empty() {
@@ -174,7 +177,7 @@ priv fn finish_batch(worker: Worker, mut batch: Batch, backoff: (BackoffRequest)
     // Jobs that are put back go to the front, so the first one comes last.
     while failed.try_pop() is .Some(entry) {
         let (job, error) = entry
-        let _ = handle_failure(worker, mut job, error, backoff, false)
+        let _ = handle_failure(worker, move job, error, backoff, false)
     }
 }
 

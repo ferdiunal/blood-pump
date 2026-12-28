@@ -183,6 +183,14 @@ These environment variables change where it looks and listens:
 
 The dashboard only looks: it cannot change jobs or queues. It has no login, so it only answers on the machine it runs on. To see it from elsewhere, forward the port with `ssh -L 3000:localhost:3000 your-server`.
 
+## How a worker spends its time
+
+Redis runs one command at a time, so a busy queue is as fast as Redis gets through its jobs. A worker here is built to keep Redis working and to stay out of its way:
+
+- **Quick jobs end many at a time.** A slot that has processed a job does not wait for Redis. It goes on with the next job, and the slot that runs out of jobs ends all of them in one round trip, which also brings the next ones. Two slots take turns at this, so that Redis has the jobs of one to work on while those of the other are processed. Redis then reads five or more commands at once instead of one, and the worker's threads sleep and wake once per round trip instead of once per job.
+- **Jobs that take a tenth of a millisecond or more get a slot each**, as `concurrency` promises. A job that turns out slow among quick ones holds the others up for one round trip at most.
+- **A lost reply does not strand a job.** If the connection breaks while jobs are being ended, the worker ends them again. If Redis had ended them already and handed out the next jobs, the worker finds those by its lock token and processes them. Without that, they would stay active until their locks expire, and count as stalled.
+
 ## Know before you use it
 
 - **At least once:** a job whose worker dies, or cannot renew its lock, runs again. Make processors safe to repeat.
@@ -200,7 +208,7 @@ blood check
 blood test
 ```
 
-`lua/` holds BullMQ's scripts, unchanged, and four of our own: `groups`, `takeBatch`, `saveReturnValue` and `countFinished`. After changing them, run `blood run tools/embed_lua.blood` to update `src/lua.blood`. The dashboard's page is in `dashboard/web`; after changing it, run `blood run tools/embed_page.blood`.
+`lua/` holds BullMQ's scripts, unchanged, and five of our own: `groups`, `takeBatch`, `saveReturnValue`, `countFinished` and `heldJobs`. After changing them, run `blood run tools/embed_lua.blood` to update `src/lua.blood`. The dashboard's page is in `dashboard/web`; after changing it, run `blood run tools/embed_page.blood`.
 
 ## Licence
 

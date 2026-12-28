@@ -122,6 +122,12 @@ pub struct Worker {
     /// Since when jobs have been waiting for a batch to fill, or zero.
     priv short_since_ms: std.sync.Atomic<u64>
     priv active: std.sync.Mutex<Vec<ActiveJob>>
+    /// What the slots share.
+    priv desk: std.sync.Mutex<Desk>
+    /// One message for each slot that is to wake up.
+    priv calls: std.sync.Channel<()>
+    /// Claims that may hold jobs, because the reply to taking them got lost.
+    priv doubts: std.sync.Mutex<Vec<Claim>>
     /// Holds one message at most: look at the state again.
     priv changes: std.sync.Channel<()>
     priv events: std.sync.Channel<WorkerEvent>
@@ -179,6 +185,9 @@ pub fn Worker.open(queue: str, options: WorkerOptions = WorkerOptions {}) -> Wor
         limited_until_ms: std.sync.Atomic.new(0u64)
         short_since_ms: std.sync.Atomic.new(0u64)
         active: std.sync.Mutex.new([])
+        desk: std.sync.Mutex.new(desk_new())
+        calls: std.sync.Channel.unbounded<()>()
+        doubts: std.sync.Mutex.new([])
         changes: std.sync.Channel.new<()>(1)
         events: std.sync.Channel.new<WorkerEvent>(std.num.max(options.event_buffer, 1))
     }
@@ -187,9 +196,12 @@ pub fn Worker.open(queue: str, options: WorkerOptions = WorkerOptions {}) -> Wor
 /// Closes the connections of a worker that is not running. Stop one that is
 /// with [[Worker.stop]] first.
 pub fn Worker.close(move worker: Worker) needs { Redis } {
-    let Worker { connection, blocking, active, changes, events, .. } = move worker
+    let Worker { connection, blocking, active, desk, calls, doubts, changes, events, .. } = move worker
     let left = std.sync.Mutex.into_inner(move active)
     for job in move left { forget(move job) }
+    let _ = std.sync.Mutex.into_inner(move desk)
+    let _ = std.sync.Mutex.into_inner(move doubts)
+    std.sync.Channel.release(move calls)
     std.sync.Channel.release(move changes)
     std.sync.Channel.release(move events)
     Redis.close(connection)
@@ -228,9 +240,6 @@ priv fn run_slots(
     backoff: (BackoffRequest) -> Option<u64>,
 ) needs { Redis, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } fails { Error } {
     if worker.started.swap(true, .SeqCst) { fail .InvalidConfig("A worker can only run once") }
-    // Each message is for one slot, and holds one job without batches.
-    let jobs = std.sync.Channel.unbounded<Vec<Job>>()
-    defer std.sync.Channel.release(move jobs)
     let done = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move done)
     emit(worker, .Ready)
@@ -243,11 +252,11 @@ priv fn run_slots(
         while !worker.stopping.load(.SeqCst) {
             // Slots stay around when the concurrency drops; they just idle.
             while slots.len() < worker.concurrency.load(.SeqCst) {
-                slots.push_linear(fork { run_slot(worker, jobs, batching is .Some(_), processor, batch_processor, backoff) })
+                slots.push_linear(fork { run_slot(worker, batching is .Some(_), processor, batch_processor, backoff) })
             }
             failures = match batching {
-                .Some(options) => drive_batches(worker, options, jobs, failures),
-                .None => drive(worker, jobs, failures),
+                .Some(options) => drive_batches(worker, options, failures),
+                .None => drive(worker, failures),
             }
         }
 
@@ -257,7 +266,8 @@ priv fn run_slots(
             // Also interrupts whatever the processors are waiting for.
             std.tasks.scope_token().cancel()
         }
-        jobs.close()
+        worker.desk.with { mut desk => desk.is_closed = true }
+        worker.calls.close()
         for slot in move slots { slot.join_ok() }
         done.notify_all()
         renewal.join_ok()
@@ -269,12 +279,14 @@ priv fn run_slots(
 
 /// Takes a job for a free slot or waits for a reason to try again. Returns how
 /// many attempts in a row have failed.
-priv fn drive(worker: Worker, jobs: std.sync.Channel<Vec<Job>>, failures: u64) -> u64 needs { Redis, std.tasks.Tasks, std.sys.Clock } {
+priv fn drive(worker: Worker, failures: u64) -> u64 needs { Redis, std.tasks.Tasks, std.sys.Clock } {
     if !may_take(worker) { return failures }
+    take_held(worker, false)
+    let claim = new_claim(worker)
     let _ = worker.busy.fetch_add(1, .SeqCst)
-    match try take_job(worker.connection, worker.keys, new_claim(worker)) {
+    match try take_job(worker.connection, worker.keys, claim) {
         .Ok(.Job(job)) => {
-            let _ = jobs.send([job])
+            hand_out(worker, [job])
             return 0
         }
         .Ok(other) => {
@@ -284,7 +296,38 @@ priv fn drive(worker: Worker, jobs: std.sync.Channel<Vec<Job>>, failures: u64) -
         }
         .Err(e) => {
             let _ = worker.busy.fetch_sub(1, .SeqCst)
+            doubt(worker, claim, e)
             recover(worker, e, failures)
+        }
+    }
+}
+
+/// Remembers a claim whose jobs may have been taken although asking for them
+/// failed.
+priv fn doubt(worker: Worker, claim: Claim, error: Error) {
+    if !is_connection_error(error) { return }
+    worker.doubts.with { mut doubts => doubts.push(claim.clone()) }
+}
+
+/// Starts the jobs that lost replies would have brought, once Redis answers
+/// again. Otherwise they would stay active until their locks expire.
+priv fn take_held(worker: Worker, in_batches: bool) needs { Redis } {
+    let claims: Vec<Claim> = worker.doubts.with { mut doubts => std.mem.take(mut doubts) }
+    for claim in claims {
+        match try held_jobs(worker.connection, worker.keys, claim) {
+            .Ok(jobs) => {
+                if jobs.is_empty() { continue }
+                if in_batches {
+                    let _ = worker.busy.fetch_add(1, .SeqCst)
+                    hand_out(worker, jobs)
+                } else {
+                    for job in jobs {
+                        let _ = worker.busy.fetch_add(1, .SeqCst)
+                        hand_out(worker, [job.clone()])
+                    }
+                }
+            }
+            .Err(_) => worker.doubts.with { mut doubts => doubts.push(claim.clone()) },
         }
     }
 }
@@ -398,68 +441,48 @@ priv fn wait_for_slots(worker: Worker) -> bool needs { std.sys.Clock } {
     true
 }
 
-/// Processes jobs, or batches of them, one after another as the driver hands
-/// them out.
-priv fn run_slot(
-    worker: Worker,
-    jobs: std.sync.Channel<Vec<Job>>,
-    in_batches: bool,
-    processor: (mut Job, JobContext) -> Result<std.json.Value, Error>,
-    batch_processor: (mut Batch, JobContext) -> Result<(), Error>,
-    backoff: (BackoffRequest) -> Option<u64>,
-) needs { Redis, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
-    while true {
-        let received: Option<Vec<Job>> = (try jobs.recv()).ok()
-        let taken: Vec<Job> = match move received {
-            .Some(taken) => taken,
-            .None => return,
-        }
-        let next: Option<Job> = .None
-        if in_batches { process_batch(worker, taken, batch_processor, backoff) } else { next = taken.try_pop() }
-        while next is .Some(_) {
-            next = match move next {
-                .Some(job) => process_job(worker, job, processor, backoff),
-                .None => .None,
-            }
-        }
-        let _ = worker.busy.fetch_sub(1, .SeqCst)
-        wake(worker)
-    }
-}
-
-/// Sees one job through and returns the one taken along with finishing it.
+/// Runs the processor on a job. Returns how to end it, unless that is done
+/// already or left to another worker.
 priv fn process_job(
     worker: Worker,
     move job: Job,
     processor: (mut Job, JobContext) -> Result<std.json.Value, Error>,
     backoff: (BackoffRequest) -> Option<u64>,
-) -> Option<Job> needs { Redis, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+) -> Option<Ending> needs { Redis, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
     let id = job.id.clone()
     let cancel = std.tasks.CancelSource.new()
     defer cancel.close()
     enter(worker, job, cancel)
+    let started = std.sys.Clock.now()
     let scheduled = continue_schedule(worker, job)
     let reason = doomed(worker, job)
-    let result: Result<std.json.Value, Error> = if !reason.is_empty() {
-        .Err(.Unrecoverable(reason))
-    } else {
-        let ttl_ms = worker.options.ttl_ms_by_name.lookup_str(job.name) ?? worker.options.ttl_ms
-        within(ttl_ms, cancel.token()) { processor(mut job, JobContext { worker, token: cancel.token() }) }
-    }
+    let result: Result<std.json.Value, Error> = if !reason.is_empty() { .Err(.Unrecoverable(reason)) } else { call_processor(worker, mut job, cancel.token(), processor) }
     // Otherwise the schedule would end here.
     if !scheduled { let _ = continue_schedule(worker, job) }
     job.claim.group_limits.concurrency = worker.group_concurrency.load(.SeqCst)
-    let next: Option<Job> = if worker.abandoning.load(.SeqCst) {
+    let was_slow = std.sys.Clock.now() - started >= SLOW_JOB_NS
+    let ending: Option<Ending> = if worker.abandoning.load(.SeqCst) {
         // Its lock expires, and another worker picks the job up again.
         .None
     } else {
         match move result {
-            .Ok(value) => complete(worker, mut job, value, backoff),
-            .Err(e) => handle_failure(worker, mut job, e, backoff, true),
+            .Ok(value) => .Some(Ending { job, state: .Completed, outcome: value.encode(), value, fields: .Str(""), was_slow, tries: 0 }),
+            .Err(e) => fail_job(worker, move job, e, backoff, was_slow),
         }
     }
-    leave(worker, id)
-    next
+    if ending is .None { leave(worker, id) }
+    ending
+}
+
+/// Calls the processor within the time that jobs like this one may take.
+priv fn call_processor(
+    worker: Worker,
+    mut job: Job,
+    token: std.tasks.CancelToken,
+    processor: (mut Job, JobContext) -> Result<std.json.Value, Error>,
+) -> Result<std.json.Value, Error> needs { std.tasks.Tasks } {
+    let ttl_ms = worker.options.ttl_ms_by_name.lookup_str(job.name) ?? worker.options.ttl_ms
+    within(ttl_ms, token) { processor(mut job, JobContext { worker, token }) }
 }
 
 /// Records a job as running, to be cancelled by `cancel`.
@@ -543,41 +566,35 @@ priv fn is_connection_error(error: Error) -> bool {
     }
 }
 
-/// Finishes a job, trying again if the connection broke underneath.
-priv fn finish_reliably(job: Job, state: JobState, outcome: str, fields: redis.Arg, fetch_next: bool) -> Option<Job> needs { Redis, std.sys.Clock } fails { Error } {
-    let fetched: Result<Fetched, Error> = match try finish_job(job, state, outcome, fields, fetch_next) {
+/// Finishes a job, trying again if the connection broke underneath. Returns the
+/// job taken along, or why there is none.
+priv fn finish_reliably(job: Job, state: JobState, outcome: str, fields: redis.Arg, fetch_next: bool) -> Fetched needs { Redis, std.sys.Clock } fails { Error } {
+    match try finish_job(job, state, outcome, fields, fetch_next) {
         .Err(e) if is_connection_error(e) => match try finish_job(job, state, outcome, fields, fetch_next) {
             // The first attempt got through after all.
-            .Err(.JobLockMissing(_)) | .Err(.JobNotFound(_)) => .Ok(.Empty),
-            again => again,
+            .Err(.JobLockMissing(_)) | .Err(.JobNotFound(_)) => .Empty,
+            again => again?,
         },
-        first => first,
-    }
-    match fetched? {
-        .Job(next) => .Some(next),
-        _ => .None,
-    }
-}
-
-priv fn complete(worker: Worker, mut job: Job, value: std.json.Value, backoff: (BackoffRequest) -> Option<u64>) -> Option<Job> needs { Redis, std.sys.Clock } {
-    match try finish_reliably(job, .Completed, value.encode(), .Str(""), wants_next(worker)) {
-        .Ok(next) => {
-            emit(worker, .Completed { id: job.id.clone(), value: value.clone() })
-            next
-        }
-        // The job has children that are pending or have failed.
-        .Err(.Failed(reason)) => handle_failure(worker, mut job, .Failed(reason), backoff, true),
-        .Err(.Unrecoverable(reason)) => handle_failure(worker, mut job, .Unrecoverable(reason), backoff, true),
-        .Err(e) => {
-            emit(worker, .Error(e))
-            .None
-        }
+        first => first?,
     }
 }
 
 /// Fails, retries or puts back a job, whichever `error` asks for. Returns the
 /// job taken in the same round trip if `fetch_next` allows for one.
-priv fn handle_failure(worker: Worker, mut job: Job, error: Error, backoff: (BackoffRequest) -> Option<u64>, fetch_next: bool) -> Option<Job> needs { Redis, std.sys.Clock } {
+priv fn handle_failure(worker: Worker, move job: Job, error: Error, backoff: (BackoffRequest) -> Option<u64>, fetch_next: bool) -> Option<Job> needs { Redis, std.sys.Clock } {
+    let id = job.id.clone()
+    match fail_job(worker, move job, error, backoff, true) {
+        .Some(ending) => end_alone(worker, move ending, fetch_next, backoff),
+        .None => {
+            leave(worker, id)
+            .None
+        }
+    }
+}
+
+/// Retries or puts back a job, whichever `error` asks for. Returns how to fail
+/// it for good if that is what remains.
+priv fn fail_job(worker: Worker, move job: Job, error: Error, backoff: (BackoffRequest) -> Option<u64>, was_slow: bool) -> Option<Ending> needs { Redis, std.sys.Clock } {
     match error {
         .Delayed | .Waiting | .WaitingChildren => return .None,
         .RateLimited { delay_ms } => {
@@ -596,19 +613,14 @@ priv fn handle_failure(worker: Worker, mut job: Job, error: Error, backoff: (Bac
     let reason = "$error"
     let delay: Option<u64> = if job.is_discarded() || error is .Unrecoverable(_) { .None } else { retry_delay(worker, job, reason, backoff) }
     let fields = record_failure(mut job, reason)
-    let moved: Result<Option<Job>, Error> = match delay {
-        .None => try finish_reliably(job, .Failed, reason, fields, fetch_next && wants_next(worker)),
-        .Some(0) => try { retry_now(job, fields)?; .None },
-        .Some(delay_ms) => try { delay_job(job, delay_ms, true, fields)?; .None },
+    let moved: Result<(), Error> = match delay {
+        .None => return .Some(Ending { job, state: .Failed, outcome: reason, value: .Null, fields, was_slow, tries: 0 }),
+        .Some(0) => try retry_now(job, fields),
+        .Some(delay_ms) => try delay_job(job, delay_ms, true, fields),
     }
-    emit(worker, .Failed { id: job.id.clone(), reason, will_retry: delay is .Some(_) })
-    match move moved {
-        .Ok(next) => next,
-        .Err(e) => {
-            emit(worker, .Error(e))
-            .None
-        }
-    }
+    emit(worker, .Failed { id: job.id.clone(), reason, will_retry: true })
+    if moved is .Err(e) { emit(worker, .Error(e)) }
+    .None
 }
 
 /// Returns a job to the queue because of a rate limit, which `delay_ms` starts.

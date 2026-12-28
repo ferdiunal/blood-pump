@@ -1,0 +1,250 @@
+namespace bullmq
+
+priv fn desk_job(queue: Queue, id: str) -> Job { job_from_hash(queue.connection, queue.keys, id, Map.new()) }
+
+/// A processed job to put on the desk.
+priv fn ending_of(queue: Queue, id: str, was_slow: bool) -> Ending {
+    Ending { job: desk_job(queue, id), state: .Completed, outcome: "null", value: .Null, fields: .Str(""), was_slow, tries: 0 }
+}
+
+/// How to complete `job` after `tries` attempts that the connection broke.
+priv fn ending_for(job: Job, tries: u64) -> Ending {
+    Ending { job: job.clone(), state: .Completed, outcome: "null", value: .Null, fields: .Str(""), was_slow: false, tries }
+}
+
+priv fn taken_of(queue: Queue, id: str, is_slow: bool) -> Taken { Taken { jobs: [desk_job(queue, id)], is_slow } }
+
+/// Puts jobs on the desk as a round trip would have brought them.
+priv fn put_taken(worker: Worker, queue: Queue, count: u64, is_slow: bool) {
+    worker.desk.with { mut desk =>
+        for i in 0..count { desk.taken.push_back(taken_of(queue, "$i", is_slow)) }
+    }
+}
+
+/// How many jobs the step takes on a round trip, or `.None` if it is another.
+priv fn ended_count(step: Step) -> Option<u64> {
+    match step { .End(endings) => .Some(endings.len()), _ => .None }
+}
+
+priv fn is_start(step: Step) -> bool { step is .Start(_) }
+
+test "quick jobs share two round trips, and slow ones do not wait" {
+    provide { std.sys.Host, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue)?
+        defer worker.close()
+        hand_in(worker, ending_of(queue, "1", false))
+        assert ended_count(next_step(worker, false)) == .Some(1)
+        hand_in(worker, ending_of(queue, "2", false))
+        assert ended_count(next_step(worker, false)) == .Some(1)
+        // Both are under way: the third waits for one to come back.
+        hand_in(worker, ending_of(queue, "3", false))
+        assert next_step(worker, false) is .Sleep
+        assert worker.desk.with({ mut desk => desk.idle == 1 && desk.trips == 2 })
+        // A job that took long goes at once, and takes along what is there.
+        hand_in(worker, ending_of(queue, "4", true))
+        assert ended_count(next_step(worker, false)) == .Some(2)
+        assert worker.desk.with({ mut desk => desk.slow == 0 && desk.ended.is_empty() })
+        // The one that comes back takes what has gathered.
+        hand_in(worker, ending_of(queue, "5", false))
+        hand_in(worker, ending_of(queue, "6", false))
+        assert next_step(worker, false) is .Sleep
+        let nothing: Vec<Taken> = []
+        let none: Vec<Ending> = []
+        come_back(worker, mut nothing, mut none)
+        come_back(worker, mut nothing, mut none)
+        assert ended_count(next_step(worker, false)) == .Some(2)
+    }
+}
+
+test "a round trip takes as many jobs as fit, and a full one does not wait" {
+    provide { std.sys.Host, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue)?
+        defer worker.close()
+        worker.desk.with { mut desk => desk.trips = SHARED_TRIPS }
+        for i in 0..MAX_TOGETHER + 8 { hand_in(worker, ending_of(queue, "$i", false)) }
+        assert ended_count(next_step(worker, false)) == .Some(MAX_TOGETHER)
+        assert next_step(worker, false) is .Sleep
+        assert worker.desk.with({ mut desk => desk.ended.len() == 8 && desk.ended[0].job.id == "$MAX_TOGETHER" })
+    }
+}
+
+test "a slot that starts a job leaves the rest to one that is awake" {
+    provide { std.sys.Host, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue)?
+        defer worker.close()
+        // Nobody else is awake: it calls a slot, once.
+        worker.desk.with { mut desk => desk.idle = 3 }
+        put_taken(worker, queue, 3, false)
+        assert is_start(next_step(worker, false))
+        assert worker.desk.with({ mut desk => desk.called == 1 && desk.idle == 2 })
+        assert is_start(next_step(worker, false))
+        assert worker.desk.with({ mut desk => desk.called == 1 })
+        // The last job leaves nothing behind.
+        assert is_start(next_step(worker, true))
+        assert worker.desk.with({ mut desk => desk.called == 0 && desk.idle == 2 })
+
+        // A slot on a round trip is back before a quick job is over.
+        worker.desk.with { mut desk => desk.trips = 1 }
+        put_taken(worker, queue, 2, false)
+        assert is_start(next_step(worker, false))
+        assert worker.desk.with({ mut desk => desk.called == 0 })
+        assert is_start(next_step(worker, false))
+        // That is too late for what waits behind a job that takes long.
+        put_taken(worker, queue, 2, true)
+        assert is_start(next_step(worker, false))
+        assert worker.desk.with({ mut desk => desk.called == 1 && desk.idle == 1 })
+    }
+}
+
+test "a slot that holds all quick jobs shares them with the one it called" {
+    provide { std.sys.Host, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue)?
+        defer worker.close()
+        worker.desk.with { mut desk => desk.idle = 1 }
+        put_taken(worker, queue, 4, false)
+        assert is_start(next_step(worker, false))
+        hand_in(worker, ending_of(queue, "0", false))
+        assert is_start(next_step(worker, false))
+        hand_in(worker, ending_of(queue, "1", false))
+        // Half are done: their round trip starts, and the other slot does the rest.
+        assert ended_count(next_step(worker, false)) == .Some(2)
+        assert worker.desk.with({ mut desk => desk.taken.len() == 2 && desk.trips == 1 })
+        assert is_start(next_step(worker, true))
+        assert is_start(next_step(worker, false))
+    }
+}
+
+test "jobs that take long get a slot each when they come back" {
+    provide { std.sys.Host, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue)?
+        defer worker.close()
+        worker.desk.with { mut desk =>
+            desk.idle = 5
+            desk.trips = 1
+        }
+        let next: Vec<Taken> = [taken_of(queue, "1", true), taken_of(queue, "2", false), taken_of(queue, "3", true), taken_of(queue, "4", true)]
+        let again: Vec<Ending> = [ending_of(queue, "5", false)]
+        come_back(worker, mut next, mut again)
+        // The slot that brought them starts one itself.
+        assert worker.desk.with({ mut desk => desk.called == 2 && desk.idle == 3 && desk.trips == 0 })
+        assert worker.desk.with({ mut desk => desk.taken.len() == 4 && desk.ended.len() == 1 })
+        assert worker.desk.with({ mut desk => match desk.taken.front() { .Some(taken) => taken.jobs[0].id == "1", .None => false } })
+    }
+}
+
+test "many quick jobs are each processed once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue, concurrency: 10)?
+        defer worker.close()
+        let _ = queue.add_bulk([BulkJob { name: "n", data: json(i) } for i in 0..500u64])?
+        let seen = std.sync.Mutex.new<Vec<u64>>([])
+        let events = run_until(worker, 500) { mut job, _ =>
+            seen.with { mut seen => seen.push(job.data.as_u64() ?? 999) }
+            .Ok(job.data.clone())
+        }
+        let numbers = std.sync.Mutex.into_inner(move seen)
+        numbers.sort()
+        assert numbers == [i for i in 0..500u64]
+        assert events.len() == 500 && events.all({ event => event is .Completed { .. } })
+        assert queue.counts()? == JobCounts { completed: 500 }
+        assert read_job(queue, "500")?.return_value.as_u64() == .Some(499)
+    }
+}
+
+test "a job that takes long does not hold up the quick ones behind it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue, concurrency: 5)?
+        defer worker.close()
+        let _ = queue.add_bulk([BulkJob { name: if i == 20 { "long" } else { "quick" }, data: json(i) } for i in 0..60u64])?
+        let quick = std.sync.Atomic.new(0u64)
+        let was_held_up = std.sync.Atomic.new(false)
+        let events = run_until(worker, 60) { mut job, _ =>
+            if job.name == "long" {
+                // Until all others are over, however long that takes.
+                let waited: u64 = 0
+                while quick.load(.SeqCst) < 59 && waited < 8_000 {
+                    let _ = pause(1)
+                    waited += 1
+                }
+                if quick.load(.SeqCst) < 59 { was_held_up.store(true, .SeqCst) }
+            } else {
+                let _ = quick.fetch_add(1, .SeqCst)
+            }
+            .Ok(.Null)
+        }
+        assert !was_held_up.load(.SeqCst)
+        assert events.len() == 60 && queue.counts()? == JobCounts { completed: 60 }
+    }
+}
+
+test "a job taken along by a reply that got lost is found again" {
+    provide { std.sys.Host, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue)?
+        defer worker.close()
+        let _ = queue.add_bulk([BulkJob { name: "n", data: json(i) } for i in 0..3u64])?
+        let claim = new_claim(worker)
+        let .Job(first) = take_job(worker.connection, worker.keys, claim)? else { fail Error.Failed("no first job") }
+        // Its reply is the one the worker never sees.
+        let .Job(second) = finish_job(first, .Completed, "null", .Str(""), true)? else { fail Error.Failed("no second job") }
+        assert held_jobs(worker.connection, worker.keys, claim)?.map({ job => job.id.clone() }) == [second.id.clone()]
+
+        // Ending the first job again says that it is over, which is no reason
+        // to believe that a job came along unless the connection broke before.
+        let unaware = end_together(worker, [ending_for(first, 0)])?
+        assert unaware.len() == 1 && unaware[0] is .Err(.JobLockMissing(_))
+        let again = end_together(worker, [ending_for(first, 1)])?
+        let .Ok(.Job(found)) = again[0] else { fail Error.Failed("the job is lost") }
+        assert found.id == second.id && found.claim.token == claim.token && found.data.as_u64() == .Some(1)
+
+        // A lock that ran out is another matter: that job was not ended.
+        let lock = "${queue.keys.job(found.id)}:lock"
+        let _ = Redis.run(queue.connection, lock, [.Str("DEL"), text_arg(lock)])?
+        let lost = end_together(worker, [ending_for(found, 1)])?
+        assert lost[0] is .Err(.JobLockMissing(_)) && read_job(queue, found.id)?.finished_on_ms is .None
+        let _ = Redis.run(queue.connection, lock, [.Str("SET"), text_arg(lock), text_arg(claim.token)])?
+
+        // The job found ends like any other, and takes the third along.
+        let rest = end_together(worker, [ending_for(found, 0)])?
+        let .Ok(.Job(third)) = rest[0] else { fail Error.Failed("no third job") }
+        assert third.data.as_u64() == .Some(2)
+        assert held_jobs(worker.connection, worker.keys, claim)?.len() == 1
+        assert held_jobs(worker.connection, worker.keys, new_claim(worker))?.is_empty()
+    }
+}
+
+test "jobs taken by a request that failed start once Redis answers again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue)?
+        defer worker.close()
+        let _ = queue.add("held", 7u64)?
+        let claim = new_claim(worker)
+        // As if the reply had been lost with the connection.
+        assert take_job(worker.connection, worker.keys, claim)? is .Job(_)
+        doubt(worker, claim, .Redis(.Closed))
+        doubt(worker, new_claim(worker), .Failed("not the connection"))
+        assert worker.doubts.with({ mut doubts => doubts.len() == 1 })
+        assert queue.counts()? == JobCounts { active: 1 }
+        let events = run_until(worker, 1) { mut job, _ => .Ok(job.data.clone()) }
+        assert events.len() == 1 && events[0] is .Completed { .. }
+        assert read_job(queue, "1")?.return_value.as_u64() == .Some(7)
+        assert worker.doubts.with({ mut doubts => doubts.is_empty() })
+    }
+}

@@ -1,0 +1,406 @@
+/// How the slots of a [[Worker]] share its jobs and the round trips that end
+/// them.
+///
+/// A slot that has processed a job does not wait for Redis by itself. It leaves
+/// the job on the desk and goes on with the next one. A slot that runs out of
+/// jobs ends all that lie there in one round trip, and brings back the jobs
+/// taken along with them. With quick jobs, two slots that take turns do the
+/// work of all, and Redis reads many commands at once; no slot sleeps and wakes
+/// for each job. Jobs that take long get a slot each, as they need.
+namespace bullmq
+
+/// From this duration on, a job is worth a slot of its own. Two slots that
+/// process shorter ones in a row keep up with what Redis can end.
+priv const SLOW_JOB_NS: u64 = 100_000
+
+/// How many round trips quick jobs share. With two, Redis has the jobs of one
+/// to work on while those of the other are processed.
+priv const SHARED_TRIPS: u64 = 2
+
+/// Jobs that have been taken and wait for a slot: one, or a batch.
+priv struct Taken {
+    priv jobs: Vec<Job>
+    /// Whether they may take long, so that what is behind them must not wait
+    /// for the same slot.
+    priv is_slow: bool
+}
+
+/// A processed job that waits to be ended in Redis.
+priv struct Ending {
+    priv job: Job
+    /// `.Completed` or `.Failed`.
+    priv state: JobState
+    /// The result as JSON, or why the job failed.
+    priv outcome: str
+    priv value: std.json.Value
+    /// What to store about a failed attempt.
+    priv fields: redis.Arg
+    priv was_slow: bool
+    /// How often ending it has failed because of the connection.
+    priv tries: u64
+}
+
+priv struct Desk {
+    priv taken: std.VecDeque<Taken>
+    priv ended: Vec<Ending>
+    /// How many of `ended` took long.
+    priv slow: u64
+    /// Round trips under way that end jobs.
+    priv trips: u64
+    /// Slots that sleep.
+    priv idle: u64
+    /// Slots that have been called and are waking up.
+    priv called: u64
+    priv is_closed: bool
+}
+
+priv fn desk_new() -> Desk {
+    Desk { taken: std.VecDeque.new(), ended: [], slow: 0, trips: 0, idle: 0, called: 0, is_closed: false }
+}
+
+priv enum Step {
+    Start(Taken)
+    End(Vec<Ending>)
+    Sleep
+    Stop
+}
+
+/// What became of a job that was to be ended.
+priv enum Settled {
+    /// It is over, and this job was taken along.
+    Next(Taken)
+    /// It is to be ended once more, or in another way.
+    Again(Ending)
+    /// It is over or lost, and its slot is free.
+    Free
+}
+
+/// Wakes a sleeping slot, if there is one.
+priv fn call_slot(worker: Worker, mut desk: Desk) {
+    if desk.idle == 0 { return }
+    desk.idle -= 1
+    desk.called += 1
+    let _ = worker.calls.try_send(())
+}
+
+/// Whether a round trip may start for the jobs that wait to be ended. Quick
+/// ones wait for one of the shared round trips to come back, unless they fill
+/// one.
+priv fn may_end(desk: Desk) -> bool {
+    !desk.ended.is_empty() && (desk.trips < SHARED_TRIPS || desk.slow > 0 || desk.ended.len() >= MAX_TOGETHER)
+}
+
+/// Whether a slot that holds all quick jobs should leave half of them to the
+/// slot it has called, so that their round trips overlap from now on.
+priv fn should_split(desk: Desk) -> bool {
+    desk.trips == 0 && desk.called > 0 && !desk.taken.is_empty() && desk.ended.len() >= desk.taken.len()
+}
+
+/// What a slot does next. `was_called` says that it comes from sleeping.
+priv fn next_step(worker: Worker, was_called: bool) -> Step {
+    worker.desk.with { mut desk =>
+        if was_called { desk.called = desk.called.saturating_sub(1) }
+        if desk.is_closed {
+            .Stop
+        } else if should_split(desk) {
+            leave_with_ended(worker, mut desk)
+        } else if desk.taken.pop_front() is .Some(taken) {
+            // A slot on a round trip is back soon, and one that was called is
+            // on its way. Otherwise what is left may wait as long as this job
+            // takes.
+            let is_left = !desk.taken.is_empty() || may_end(desk)
+            if is_left && desk.called == 0 && (desk.trips == 0 || taken.is_slow) { call_slot(worker, mut desk) }
+            .Start(taken)
+        } else if may_end(desk) {
+            leave_with_ended(worker, mut desk)
+        } else {
+            desk.idle += 1
+            .Sleep
+        }
+    }
+}
+
+/// Takes the jobs to end on a round trip, as many as fit in one.
+priv fn leave_with_ended(worker: Worker, mut desk: Desk) -> Step {
+    let all = std.mem.take(mut desk.ended)
+    let endings: Vec<Ending> = []
+    for ending in move all {
+        if endings.len() < MAX_TOGETHER {
+            if ending.was_slow { desk.slow = desk.slow.saturating_sub(1) }
+            endings.push(ending)
+        } else {
+            desk.ended.push(ending)
+        }
+    }
+    desk.trips += 1
+    if desk.called == 0 && may_end(desk) { call_slot(worker, mut desk) }
+    .End(endings)
+}
+
+/// Puts jobs on the desk for a slot to start, and wakes one for them.
+priv fn hand_out(worker: Worker, move jobs: Vec<Job>) {
+    let waiting: Vec<Taken> = [Taken { jobs, is_slow: true }]
+    worker.desk.with { mut desk =>
+        while waiting.try_pop() is .Some(taken) { desk.taken.push_back(taken) }
+        call_slot(worker, mut desk)
+    }
+}
+
+/// Puts a processed job on the desk for the next round trip.
+priv fn hand_in(worker: Worker, move ending: Ending) {
+    let waiting: Vec<Ending> = [ending]
+    worker.desk.with { mut desk => put_ended(mut desk, mut waiting) }
+}
+
+priv fn put_ended(mut desk: Desk, mut endings: Vec<Ending>) {
+    endings.reverse()
+    while endings.try_pop() is .Some(ending) {
+        if ending.was_slow { desk.slow += 1 }
+        desk.ended.push(ending)
+    }
+}
+
+/// Ends a round trip: puts down the jobs it brought and those to end again.
+priv fn come_back(worker: Worker, mut next: Vec<Taken>, mut again: Vec<Ending>) {
+    worker.desk.with { mut desk =>
+        desk.trips = desk.trips.saturating_sub(1)
+        put_ended(mut desk, mut again)
+        let slow: u64 = 0
+        next.reverse()
+        while next.try_pop() is .Some(taken) {
+            if taken.is_slow { slow += 1 }
+            desk.taken.push_back(taken)
+        }
+        // This slot starts one of them itself.
+        while slow > 1 {
+            call_slot(worker, mut desk)
+            slow -= 1
+        }
+    }
+}
+
+/// Frees slots whose jobs are over without others taken along.
+priv fn free_slots(worker: Worker, count: u64) {
+    if count == 0 { return }
+    let _ = worker.busy.fetch_sub(count, .SeqCst)
+    wake(worker)
+}
+
+/// Processes jobs, or batches of them, and ends those that lie on the desk,
+/// until the worker closes.
+priv fn run_slot(
+    worker: Worker,
+    in_batches: bool,
+    processor: (mut Job, JobContext) -> Result<std.json.Value, Error>,
+    batch_processor: (mut Batch, JobContext) -> Result<(), Error>,
+    backoff: (BackoffRequest) -> Option<u64>,
+) needs { Redis, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+    let was_called = false
+    while true {
+        let step = next_step(worker, was_called)
+        was_called = false
+        match move step {
+            .Stop => return,
+            .Sleep => {
+                // Fails once the worker closes or its task is cancelled.
+                if (try worker.calls.recv()).is_err() { return }
+                was_called = true
+            }
+            .Start(taken) => {
+                if in_batches {
+                    process_batch(worker, taken.jobs, batch_processor, backoff)
+                    free_slots(worker, 1)
+                } else {
+                    start_taken(worker, move taken, processor, backoff)
+                }
+            }
+            .End(endings) => end_jobs(worker, move endings, backoff),
+        }
+    }
+}
+
+/// Processes a single job and leaves it to be ended.
+priv fn start_taken(
+    worker: Worker,
+    move taken: Taken,
+    processor: (mut Job, JobContext) -> Result<std.json.Value, Error>,
+    backoff: (BackoffRequest) -> Option<u64>,
+) needs { Redis, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+    let .Some(job) = taken.jobs.try_pop() else {
+        free_slots(worker, 1)
+        return
+    }
+    match process_job(worker, move job, processor, backoff) {
+        // What a group allows next depends on this job being over.
+        .Some(ending) if is_grouped(ending.job) => {
+            let was_slow = ending.was_slow
+            match end_alone(worker, move ending, true, backoff) {
+                .Some(next) => come_back_with(worker, move next, was_slow),
+                .None => free_slots(worker, 1),
+            }
+        }
+        .Some(ending) => hand_in(worker, move ending),
+        .None => free_slots(worker, 1),
+    }
+}
+
+/// Puts down a job that was not taken on one of the counted round trips.
+priv fn come_back_with(worker: Worker, move job: Job, is_slow: bool) {
+    let waiting: Vec<Taken> = [Taken { jobs: [job], is_slow }]
+    worker.desk.with { mut desk =>
+        while waiting.try_pop() is .Some(taken) { desk.taken.push_back(taken) }
+    }
+}
+
+/// Ends jobs in one round trip, reports what became of them, and puts the
+/// jobs taken along on the desk.
+priv fn end_jobs(worker: Worker, move endings: Vec<Ending>, backoff: (BackoffRequest) -> Option<u64>) needs { Redis, std.sys.Clock } {
+    let next: Vec<Taken> = []
+    let again: Vec<Ending> = []
+    let freed: u64 = 0
+    match try end_together(worker, endings) {
+        .Ok(results) => {
+            results.reverse()
+            for ending in move endings {
+                let result: Result<Fetched, Error> = results.try_pop() ?? .Err(.ConnectionClosed)
+                match settle(worker, move ending, move result, backoff) {
+                    .Next(taken) => next.push(taken),
+                    .Again(other) => again.push(other),
+                    .Free => freed += 1,
+                }
+            }
+        }
+        .Err(e) if is_connection_error(e) && !is_giving_up(worker) => {
+            emit(worker, .Error(e.clone()))
+            // One lost connection is replaced at once.
+            let is_first = endings.all({ ending => ending.tries == 0 })
+            if !is_first { let _ = pause(worker.options.error_delay_ms) }
+            for ending in move endings {
+                ending.tries += 1
+                again.push(ending)
+            }
+        }
+        .Err(e) => {
+            for ending in move endings {
+                match settle(worker, move ending, .Err(e.clone()), backoff) {
+                    .Again(other) => again.push(other),
+                    _ => freed += 1,
+                }
+            }
+        }
+    }
+    come_back(worker, mut next, mut again)
+    free_slots(worker, freed)
+}
+
+/// Whether the worker no longer waits for Redis to come back.
+priv fn is_giving_up(worker: Worker) -> bool {
+    worker.stopping.load(.SeqCst) || worker.abandoning.load(.SeqCst) || std.tasks.scope_cancelled()
+}
+
+/// Ends jobs in one round trip, each taking another job along if the worker
+/// wants more. The results are in the order of `endings`.
+priv fn end_together(worker: Worker, endings: [Ending]) -> Vec<Result<Fetched, Error>> needs { Redis, std.sys.Clock } fails { Error } {
+    let now = now_ms()
+    let fetch_next = wants_next(worker)
+    let calls = [finish_call(ending.job, ending.state, ending.outcome, ending.fields, fetch_next, now) for ending in endings]
+    let replies = run_calls(worker.connection, calls, false)?
+    [end_result(worker, endings[i], replies[i]) for i in 0..endings.len()]
+}
+
+priv fn end_result(worker: Worker, ending: Ending, reply: Result<redis.Value, redis.ServerError>) -> Result<Fetched, Error> needs { Redis, std.sys.Clock } {
+    let result: Result<Fetched, Error> = try { fetched_after(ending.job, slot_reply(reply)?, [])? }
+    match move result {
+        // An earlier attempt got through after all, and may have taken a job.
+        .Err(.JobNotFound(_)) if ending.tries > 0 => .Ok(held_job(worker, ending.job.claim)),
+        .Err(.JobLockMissing(id)) if ending.tries > 0 => match try was_ended(worker, ending.job) {
+            .Ok(true) => .Ok(held_job(worker, ending.job.claim)),
+            // The lock ran out while Redis was away, and the job runs again.
+            .Ok(false) => .Err(.JobLockMissing(id)),
+            .Err(e) => {
+                doubt(worker, ending.job.claim, e)
+                .Err(.JobLockMissing(id))
+            }
+        },
+        other => other,
+    }
+}
+
+/// Whether Redis has the job as completed or failed.
+priv fn was_ended(worker: Worker, job: Job) -> bool needs { Redis } fails { Error } {
+    let key = worker.keys.job(job.id)
+    reply_i64(Redis.run(worker.connection, key, [.Str("HEXISTS"), text_arg(key), .Str("finishedOn")])?) == .Some(1)
+}
+
+/// The job that a lost reply would have brought, if there is one.
+priv fn held_job(worker: Worker, claim: Claim) -> Fetched needs { Redis } {
+    match try held_jobs(worker.connection, worker.keys, claim) {
+        .Ok(jobs) => match jobs.try_pop() {
+            .Some(job) => .Job(job),
+            .None => .Empty,
+        },
+        .Err(e) => {
+            // The worker looks again before it takes its next job.
+            doubt(worker, claim, e)
+            emit(worker, .Error(e))
+            .Empty
+        }
+    }
+}
+
+/// Reports how ending a job went, and fails it instead if it could not complete.
+priv fn settle(worker: Worker, move ending: Ending, move result: Result<Fetched, Error>, backoff: (BackoffRequest) -> Option<u64>) -> Settled needs { Redis, std.sys.Clock } {
+    let Ending { job, state, outcome, value, was_slow, .. } = move ending
+    let id = job.id.clone()
+    let settled: Settled = if state is .Completed {
+        match move result {
+            .Ok(fetched) => {
+                emit(worker, .Completed { id: id.clone(), value })
+                next_of(move fetched, was_slow)
+            }
+            // The job has children that are pending or have failed.
+            .Err(.Failed(reason)) => again_or_free(fail_job(worker, move job, .Failed(reason), backoff, was_slow)),
+            .Err(.Unrecoverable(reason)) => again_or_free(fail_job(worker, move job, .Unrecoverable(reason), backoff, was_slow)),
+            .Err(e) => {
+                emit(worker, .Error(e))
+                .Free
+            }
+        }
+    } else {
+        emit(worker, .Failed { id: id.clone(), reason: outcome, will_retry: false })
+        match move result {
+            .Ok(fetched) => next_of(move fetched, was_slow),
+            .Err(e) => {
+                emit(worker, .Error(e))
+                .Free
+            }
+        }
+    }
+    if !(settled is .Again(_)) { leave(worker, id) }
+    settled
+}
+
+priv fn next_of(move fetched: Fetched, is_slow: bool) -> Settled {
+    match move fetched {
+        .Job(job) => .Next(Taken { jobs: [job], is_slow }),
+        _ => .Free,
+    }
+}
+
+priv fn again_or_free(move ending: Option<Ending>) -> Settled {
+    match move ending {
+        .Some(other) => .Again(other),
+        .None => .Free,
+    }
+}
+
+/// Ends one job in a round trip of its own, and returns the job taken along if
+/// `fetch_next` allows for one.
+priv fn end_alone(worker: Worker, move ending: Ending, fetch_next: bool, backoff: (BackoffRequest) -> Option<u64>) -> Option<Job> needs { Redis, std.sys.Clock } {
+    let result: Result<Fetched, Error> = try finish_reliably(ending.job, ending.state, ending.outcome, ending.fields, fetch_next && wants_next(worker))
+    match settle(worker, move ending, move result, backoff) {
+        .Next(taken) => taken.jobs.try_pop(),
+        .Again(other) => end_alone(worker, move other, fetch_next, backoff),
+        .Free => .None,
+    }
+}
