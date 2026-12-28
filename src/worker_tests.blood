@@ -484,3 +484,70 @@ test "bad worker options are refused" {
         assert open_error("a:b") != "none"
     }
 }
+
+test "a retry continues from the last saved return value" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let _ = queue.add("steps", 0u64, attempts: 3)?
+        let worker = test_worker(queue)?
+        defer worker.close()
+        let steps = std.sync.Mutex.new<Vec<u64>>([])
+        let events = run_until(worker, 3) { mut job, _ =>
+            let step = job.return_value.as_u64() ?? 0
+            steps.with { mut steps => steps.push(step) }
+            for next in step + 1..step + 3 {
+                if (try job.save_return_value(next)) is .Err(e) { return .Err(e.clone()) }
+            }
+            if step < 4 { .Err(.Failed("again")) } else { .Ok(job.return_value.clone()) }
+        }
+        let steps = std.sync.Mutex.into_inner(move steps)
+        assert steps == [0u64, 2, 4].to_vec()
+        assert events[2] is .Completed { id: "1", value } && value == json(6u64)
+        assert read_job(queue, "1")?.return_value == json(6u64)
+    }
+}
+
+test "only the worker that holds a job may save its return value" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let _ = queue.add("a", 0u64)?
+        let worker = test_worker(queue)?
+        defer worker.close()
+        let job = worker.next_job()?.get()?
+        job.save_return_value("half")?
+        assert read_job(queue, "1")?.return_value == json("half")
+        job.move_to_completed("whole")?
+        assert (try job.save_return_value("late")) is .Err(.JobLockMissing("1"))
+        assert read_job(queue, "1")?.return_value == json("whole")
+        assert queue.remove("1")?
+        assert (try job.save_return_value("gone")) is .Err(.JobNotFound("1"))
+        assert queue.job("1")? is .None
+    }
+}
+
+test "jobs that take too long are cut short" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        for name in ["sleeps", "polls", "waits", "quick", "patient"] { let _ = queue.add(name, 0u64)? }
+        let limits: Map<str, u64> = Map.new()
+        limits.insert("patient", 0u64)
+        let worker = test_worker(queue, concurrency: 5, ttl_ms: 60, ttl_ms_by_name: limits)?
+        defer worker.close()
+        let started = now_ms()
+        let events = run_until(worker, 5) { mut job, ctx =>
+            if job.name == "sleeps" { let _ = std.tasks.sleep(std.time.seconds(30)) ?? () }
+            if job.name == "waits" { let _ = ctx.token.wait_timeout(30_000_000_000) }
+            if job.name == "patient" { let _ = std.tasks.sleep(std.time.millis(150)) ?? () }
+            while job.name == "polls" && !ctx.is_cancelled() {}
+            .Ok(.Null)
+        }
+        assert now_ms() - started < 5_000
+        let late = "job took longer than 60 ms"
+        for id in ["1", "2", "3"] { assert read_job(queue, id)?.failed_reason == late }
+        assert events.any({ event => event is .Completed { id: "4", .. } })
+        assert events.any({ event => event is .Completed { id: "5", .. } })
+    }
+}

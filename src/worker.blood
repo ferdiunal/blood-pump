@@ -35,6 +35,12 @@ pub struct WorkerOptions {
     pub group: GroupLimits = GroupLimits {}
     /// Longest wait on a rate limit before asking again.
     pub max_rate_limit_delay_ms: u64 = 30_000
+    /// Longest time a job may run. After that, whatever its processor waits for
+    /// is interrupted, [[JobContext.is_cancelled]] tells the ones that do not
+    /// wait, and the attempt fails. Zero is no limit.
+    pub ttl_ms: u64 = 0
+    /// Exceptions from `ttl_ms` by the name of the job.
+    pub ttl_ms_by_name: Map<str, u64> = Map.new()
     /// Used for jobs that say nothing themselves.
     pub remove_on_complete: Removal = .Inherit
     pub remove_on_fail: Removal = .Inherit
@@ -123,7 +129,7 @@ pub struct Worker {
 @derive(Copy)
 pub struct JobContext {
     priv worker: view Worker
-    /// Cancelled by [[Worker.cancel]]. Processors that take long should ask
+    /// Cancelled as [[JobContext.is_cancelled]] says. Processors that take long should ask
     /// `is_cancelled` now and then, or pause with `wait_timeout`.
     pub token: std.tasks.CancelToken
 }
@@ -366,7 +372,7 @@ priv fn run_slot(
     jobs: std.sync.Channel<Job>,
     processor: (mut Job, JobContext) -> Result<std.json.Value, Error>,
     backoff: (BackoffRequest) -> Option<u64>,
-) needs { Redis, std.sys.Clock, std.sys.Fs } {
+) needs { Redis, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
     while true {
         let next: Option<Job> = (try jobs.recv()).ok()
         if next is .None { return }
@@ -387,7 +393,7 @@ priv fn process_job(
     move job: Job,
     processor: (mut Job, JobContext) -> Result<std.json.Value, Error>,
     backoff: (BackoffRequest) -> Option<u64>,
-) -> Option<Job> needs { Redis, std.sys.Clock, std.sys.Fs } {
+) -> Option<Job> needs { Redis, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
     let id = job.id.clone()
     let cancel = std.tasks.CancelSource.new()
     defer cancel.close()
@@ -400,7 +406,7 @@ priv fn process_job(
     let result: Result<std.json.Value, Error> = if !reason.is_empty() {
         .Err(.Unrecoverable(reason))
     } else {
-        processor(mut job, JobContext { worker, token: cancel.token() })
+        run_processor(mut job, JobContext { worker, token: cancel.token() }, processor)
     }
     // Otherwise the schedule would end here.
     if !scheduled { let _ = continue_schedule(worker, job) }
@@ -425,6 +431,35 @@ priv fn process_job(
         .None => {}
     }
     next
+}
+
+/// Calls the processor, for no longer than [[WorkerOptions.ttl_ms]].
+priv fn run_processor(
+    mut job: Job,
+    ctx: JobContext,
+    processor: (mut Job, JobContext) -> Result<std.json.Value, Error>,
+) -> Result<std.json.Value, Error> needs { std.tasks.Tasks } {
+    let options = ctx.worker.options
+    let ttl_ms = options.ttl_ms_by_name.lookup_str(job.name) ?? options.ttl_ms
+    if ttl_ms == 0 { return processor(mut job, ctx) }
+    let done = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move done)
+    let late = std.sync.Atomic.new(false)
+    let result: Result<std.json.Value, Error> = scope {
+        let token = std.tasks.scope_token()
+        let watch: std.tasks.Task<(), std.tasks.NoError> = fork {
+            if !done.wait_timeout(ttl_ms * 1_000_000) {
+                late.store(true, .SeqCst)
+                ctx.token.cancel()
+                token.cancel()
+            }
+        }
+        let result = processor(mut job, ctx)
+        done.notify_all()
+        watch.join_ok()
+        result
+    }
+    if late.load(.SeqCst) { .Err(.Failed("job took longer than $ttl_ms ms")) } else { result }
 }
 
 /// Adds the next job of a schedule. Returns `false` if that is worth retrying.
@@ -747,4 +782,8 @@ pub fn JobContext.update_progress<T: std.Json>(ctx: JobContext, mut job: Job, pr
     emit(ctx.worker, .Progress { id: job.id.clone(), progress: job.progress.clone() })
 }
 
-pub fn JobContext.is_cancelled(ctx: JobContext) -> bool needs { std.tasks.Tasks } { ctx.token.is_cancelled() }
+/// Whether the job should end early: someone has called [[Worker.cancel]], it
+/// has exceeded [[WorkerOptions.ttl_ms]], or the worker is shutting down.
+pub fn JobContext.is_cancelled(ctx: JobContext) -> bool needs { std.tasks.Tasks } {
+    ctx.token.is_cancelled()
+}

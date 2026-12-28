@@ -241,6 +241,19 @@ pub fn Job.update_data<T: std.Json>(mut job: Job, data: T) needs { Redis } fails
     job.data = json_or_null(text)
 }
 
+/// Stores a return value while the job is still running, replacing the one
+/// before.
+///
+/// Should this attempt fail or its worker die, then the next one finds it in
+/// [[Job.return_value]] and can continue from there. A processor that ends well
+/// replaces it with what it returns.
+pub fn Job.save_return_value<T: std.Json>(mut job: Job, value: T) needs { Redis } fails { Error } {
+    let text = std.json.encode(value)
+    let reply = run_script(job.connection, SCRIPT_SAVE_RETURN_VALUE, [job.key()], [text_arg(job.claim.token), text_arg(text)])?
+    check_reply(reply, job.id, "active")?
+    job.return_value = json_or_null(text)
+}
+
 /// Appends a line to the job's log and returns how many it now has.
 pub fn Job.log(job: Job, line: str) -> u64 needs { Redis } fails { Error } {
     add_log(job.connection, job.keys, job.id, line, job.options.keep_logs)?
