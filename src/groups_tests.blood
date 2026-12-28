@@ -263,6 +263,8 @@ test "jobs lost by their worker or taken away do not block their group" {
         assert events.any({ event => event is .Completed { id: "1", .. } })
         assert events.any({ event => event is .Completed { id: "3", .. } })
         assert queue.counts()? == JobCounts { completed: 2 } && queue.groups()?.is_empty()
+        // No list knows it any more, so obliterating the queue would miss it.
+        assert queue.remove("2")?
     }
 }
 
