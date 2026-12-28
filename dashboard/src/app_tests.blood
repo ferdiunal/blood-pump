@@ -1,0 +1,145 @@
+namespace dashboard
+
+/// Where the tests find Redis; see `src/connection_tests.blood`.
+priv fn test_queue(connection: bullmq.Connection) -> bullmq.Queue needs { bullmq.Redis, std.sys.Random } fails { std.os.Errno, bullmq.Error } {
+    bullmq.Queue.on(connection, "test ${std.Uuid.v4()?.text()}", bullmq.QueueOptions { prefix: "{test}" })?
+}
+
+/// Asks for JSON with the query `parameters`, a list of names and values.
+priv fn ask<T: std.Json>(path: str, parameters: [(str, str)]) -> T needs { http.App } fails { std.json.Bad } {
+    let target = path.clone()
+    for (name, value) in parameters {
+        target.push(if target.contains("?") { "&" } else { "?" })
+        target.push("$name=")
+        std.url.encode_form(mut target, value)
+    }
+    let answer = http.call(.Get, target)
+    assert answer.status == 200 && answer.header("Cache-Control") == .Some("no-store")
+    std.json.decode<T>(text_of(answer))?
+}
+
+priv fn text_of(answer: http.Response) -> str {
+    match answer.body { .Text(text) => text.clone(), _ => "" }
+}
+
+test "the page and its files are served" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
+        let connection = bullmq.Redis.open(connection_options())?
+        provide { Dashboard.Live(connection, "{test}") } {
+            for (path, kind) in [("/", "text/html"), ("/page.css", "text/css"), ("/page.js", "text/javascript")] {
+                let answer = http.call(.Get, path)
+                assert answer.status == 200 && (answer.header("Content-Type") ?? "").starts_with(kind)
+            }
+            assert http.call(.Get, "/nope").status == 404
+            assert http.call(.Post, "/api/overview").status == 405
+        }
+    }
+}
+
+test "only this machine's own names are answered" {
+    for host in ["localhost", "localhost:3000", "127.0.0.1:3000", "[::1]:3000"] { assert is_for_this_machine(host) }
+    for host in ["", "example.com", "localhost.example.com:3000", "[::1", "192.168.0.7:3000"] { assert !is_for_this_machine(host) }
+    provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
+        let connection = bullmq.Redis.open(connection_options())?
+        provide { Dashboard.Live(connection, "{test}") } {
+            assert http.call(.Get, "/api/overview", "Host: example.com").status == 403
+        }
+    }
+}
+
+test "the overview counts the jobs of every queue without touching them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
+        let connection = bullmq.Redis.open(connection_options())?
+        let queue = test_queue(connection)?
+        defer queue.obliterate(force: true) ?? ()
+        for i in 0..3u64 { let _ = queue.add("n", i)? }
+        let _ = queue.add("later", 0u64, delay_ms: 60_000)?
+        for id in ["a", "a", "b"] { let _ = queue.add("n", 0u64, group: bullmq.Group { id: id.clone() })? }
+        let before = queue.meta()?.other
+        provide { Dashboard.Live(connection, "{test}") } {
+            let overview = ask<Overview>("/api/overview", [])?
+            assert overview.prefix == "{test}" && !overview.nodes.is_empty() && overview.nodes[0].online
+            let row = overview.queues.find({ row => row.name == queue.name }).get()?
+            assert row.waiting == 3 && row.delayed == 1 && row.grouped == 3 && row.groups == 2 && !row.paused
+        }
+        assert queue.meta()?.other == before
+    }
+}
+
+test "groups come with their limits, the longest first" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
+        let connection = bullmq.Redis.open(connection_options())?
+        let queue = test_queue(connection)?
+        defer queue.obliterate(force: true) ?? ()
+        queue.set_group_concurrency("ü&?", 4)?
+        queue.set_group_rate_limit("ü&?", bullmq.RateLimit { max: 2, duration_ms: 1_000 })?
+        for id in ["b", "ü&?", "ü&?"] { let _ = queue.add("n", 0u64, group: bullmq.Group { id: id.clone() })? }
+        let _ = queue.pause_group("b")?
+        provide { Dashboard.Live(connection, "{test}") } {
+            let found = ask<Groups>("/api/groups", [("queue", queue.name.clone())])?
+            assert found.count == 2 && found.waiting == 3 && found.active == 0
+            assert found.groups[0].id == "ü&?" && found.groups[0].status == "waiting"
+            assert found.groups[0].concurrency == .Some(4) && found.groups[0].rate_limit is .Some(LimitRow { max: 2, duration_ms: 1000 })
+            assert found.groups[1].status == "paused" && found.groups[1].concurrency is .None
+            let jobs = ask<Jobs>("/api/jobs", [("queue", queue.name.clone()), ("group", "ü&?")])?
+            assert jobs.count == 2 && jobs.jobs.len() == 2 && jobs.jobs[0].group == "ü&?"
+        }
+    }
+}
+
+test "running jobs show their progress and what they have saved" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
+        let connection = bullmq.Redis.open(connection_options())?
+        let queue = test_queue(connection)?
+        defer queue.obliterate(force: true) ?? ()
+        let worker = bullmq.Worker.open(queue.name, connection: connection_options(), prefix: "{test}", name: "alpha")?
+        defer worker.close()
+        let _ = queue.add("count", "x".repeat(400))?
+        let job = worker.try_next_job()?.get()?
+        job.update_progress(40u64)?
+        job.save_return_value(12u64)?
+        let _ = job.log("half way")?
+        provide { Dashboard.Live(connection, "{test}") } {
+            let observed = ask<Observed>("/api/observed", [("queue", queue.name.clone())])?
+            assert observed.running_count == 1 && observed.running.len() == 1
+            let row = observed.running[0].clone()
+            assert row.progress.encode() == "40" && row.return_value == "12" && row.worker == "alpha"
+            assert row.data.ends_with("…") && row.data.len() < 400
+            assert observed.events[0].kind == "progress" && observed.events[0].detail == "40" && observed.events[0].job_id == job.id
+            let later = ask<Observed>("/api/observed", [("queue", queue.name.clone()), ("after", observed.events[0].id.clone())])?
+            assert later.events.is_empty()
+            let details = ask<JobDetails>("/api/job", [("queue", queue.name.clone()), ("id", job.id.clone())])?
+            assert details.state == "active" && details.data.len() == 402 && details.logs == ["half way"].to_vec()
+        }
+    }
+}
+
+test "jobs come page by page" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
+        let connection = bullmq.Redis.open(connection_options())?
+        let queue = test_queue(connection)?
+        defer queue.obliterate(force: true) ?? ()
+        for i in 0..60u64 { let _ = queue.add("n", i)? }
+        provide { Dashboard.Live(connection, "{test}") } {
+            let first = ask<Jobs>("/api/jobs", [("queue", queue.name.clone()), ("state", "waiting")])?
+            assert first.count == 60 && first.jobs.len() == 50 && first.jobs[0].id == "1"
+            let rest = ask<Jobs>("/api/jobs", [("queue", queue.name.clone()), ("state", "waiting"), ("first", "50")])?
+            assert rest.jobs.len() == 10 && rest.jobs[9].id == "60"
+        }
+    }
+}
+
+test "mistakes and an unreachable server get an answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
+        let connection = bullmq.Redis.open(connection_options())?
+        provide { Dashboard.Live(connection, "{test}") } {
+            for path in ["/api/groups", "/api/groups?queue=a:b", "/api/jobs?queue=a&state=none", "/api/jobs?queue=a&state=%ff", "/api/jobs?queue=%zz"] {
+                assert http.call(.Get, path).status == 400
+            }
+            assert http.call(.Get, "/api/job?queue=a&id=1").status == 404
+            bullmq.Redis.close(connection)
+            let answer = http.call(.Get, "/api/overview")
+            assert answer.status == 502 && text_of(answer).contains("redis")
+        }
+    }
+}

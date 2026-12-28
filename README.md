@@ -8,6 +8,7 @@ A job queue on Redis for [Blood](https://github.com/anomalyco/blood) 0.0.25, wri
 - **Schedulers:** cron patterns with time zones, fixed intervals, limits, start and end dates
 - **Queue events:** follow a queue from anywhere, and resume where you stopped
 - **Connections:** single servers, Redis Cluster, TLS
+- **[Dashboard](#dashboard):** a web page that shows nodes, groups, running jobs and events as they happen
 
 It also has groups, batches, a time limit for jobs, and return values that survive a failed attempt. Those are not part of BullMQ; see [below](#beyond-bullmq).
 
@@ -151,6 +152,35 @@ blood run examples.groups.main
 
 `blood map --sig bullmq` lists the API, and `blood show --docs bullmq.WorkerOptions` explains one item.
 
+## Dashboard
+
+[`dashboard/`](dashboard) serves a web page that shows what your queues are doing. It also shows workers and jobs of Node.js programs.
+
+```sh
+cd dashboard
+blood run dashboard.main
+```
+
+Then open <http://localhost:3000>. The page refreshes every second:
+
+- **Overview:** all queues and how many jobs they have in each state
+- **Nodes:** the Redis servers with their replicas, and the workers and event listeners connected to them
+- **Groups:** whose turn it is, which groups are paused or at a limit, and how many of their jobs are waiting and running
+- **Observers:** the running jobs of a queue with their progress and the values they have saved so far, next to the queue's events
+- **Jobs:** the jobs in each state, with their data, results, errors and logs
+
+These environment variables change where it looks and listens:
+
+| Variable | Meaning | Default |
+| --- | --- | --- |
+| `REDIS_URL` | the Redis server | `redis://127.0.0.1:6379` |
+| `REDIS_CLUSTER` | URLs of some nodes of a cluster, separated by commas, instead of `REDIS_URL` | |
+| `REDIS_CA` | PEM certificates to trust instead of the system's | |
+| `BULLMQ_PREFIX` | the prefix of the queues | `bull` |
+| `DASHBOARD_PORT` | the port to listen on | `3000` |
+
+The dashboard only looks: it cannot change jobs or queues. It has no login, so it only answers on the machine it runs on. To see it from elsewhere, forward the port with `ssh -L 3000:localhost:3000 your-server`.
+
 ## Know before you use it
 
 - **At least once:** a job whose worker dies, or cannot renew its lock, runs again. Make processors safe to repeat.
@@ -168,7 +198,7 @@ blood check
 blood test
 ```
 
-`lua/` holds BullMQ's scripts, unchanged, and three of our own: `groups`, `takeBatch` and `saveReturnValue`. After changing them, run `blood run tools/embed_lua.blood` to update `src/lua.blood`.
+`lua/` holds BullMQ's scripts, unchanged, and three of our own: `groups`, `takeBatch` and `saveReturnValue`. After changing them, run `blood run tools/embed_lua.blood` to update `src/lua.blood`. The dashboard's page is in `dashboard/web`; after changing it, run `blood run tools/embed_page.blood`.
 
 ## Licence
 

@@ -1,0 +1,317 @@
+/// What the page gets to see, as JSON.
+namespace dashboard
+
+/// Longest text of a value in a list. The job itself is shown in full.
+priv const PREVIEW_BYTES: u64 = 300
+
+/// Most groups to send at once; those with the most jobs go first.
+priv const GROUP_ROWS: u64 = 200
+
+/// Most running jobs, jobs of another state, and events to send at once.
+priv const RUNNING_ROWS: i64 = 100
+priv const JOB_ROWS: i64 = 50
+priv const EVENT_ROWS: u64 = 100
+
+@derive(std.Json)
+priv struct Overview {
+    priv prefix: str
+    priv now_ms: u64
+    priv queues: Vec<QueueRow>
+    priv nodes: Vec<NodeRow>
+    priv clients: Vec<ClientRow>
+}
+
+@derive(std.Json)
+priv struct QueueRow {
+    priv name: str
+    priv paused: bool = false
+    priv waiting: u64 = 0
+    priv prioritized: u64 = 0
+    priv delayed: u64 = 0
+    priv waiting_children: u64 = 0
+    priv active: u64 = 0
+    priv completed: u64 = 0
+    priv failed: u64 = 0
+    /// Jobs waiting in groups, and how many groups there are.
+    priv grouped: u64 = 0
+    priv groups: u64 = 0
+    /// Why the queue could not be read, or empty.
+    priv problem: str = ""
+}
+
+@derive(std.Json)
+priv struct NodeRow {
+    priv address: str
+    priv role: str
+    priv primary: str
+    priv online: bool
+    priv version: str
+    priv uptime_seconds: Option<u64>
+    priv memory: Option<u64>
+    /// Zero for no limit.
+    priv max_memory: Option<u64>
+    priv commands_per_second: Option<u64>
+    priv connections: Option<u64>
+}
+
+/// A connected worker or event listener.
+@derive(std.Json)
+priv struct ClientRow {
+    priv queue: str
+    priv kind: str
+    priv name: str
+    priv address: str
+    priv connected_seconds: Option<u64>
+    priv idle_seconds: Option<u64>
+}
+
+@derive(std.Json)
+priv struct Observed {
+    priv now_ms: u64
+    priv running: Vec<JobRow>
+    /// How many jobs are running, although not all may be listed.
+    priv running_count: u64
+    priv events: Vec<EventRow>
+}
+
+@derive(std.Json)
+priv struct EventRow {
+    priv id: str
+    priv job_id: str
+    priv kind: str
+    priv detail: str
+}
+
+@derive(std.Json)
+priv struct Groups {
+    priv now_ms: u64
+    priv groups: Vec<GroupRow>
+    /// How many groups there are, although not all may be listed.
+    priv count: u64
+    priv waiting: u64
+    priv active: u64
+}
+
+@derive(std.Json)
+priv struct GroupRow {
+    priv id: str
+    priv status: str
+    priv waiting: u64
+    priv active: u64
+    priv concurrency: Option<u64>
+    priv rate_limit: Option<LimitRow>
+    priv until_ms: Option<u64>
+}
+
+@derive(Copy, std.Json)
+priv struct LimitRow {
+    priv max: u64
+    priv duration_ms: u64
+}
+
+@derive(std.Json)
+priv struct Jobs {
+    priv now_ms: u64
+    priv jobs: Vec<JobRow>
+    priv count: u64
+}
+
+@derive(std.Json)
+priv struct JobRow {
+    priv id: str
+    priv name: str
+    priv data: str
+    priv group: str
+    priv progress: std.json.Value
+    priv return_value: str
+    priv failed_reason: str
+    priv attempts_made: u64
+    priv attempts: u64
+    priv priority: u64
+    priv added_ms: u64
+    priv delay_ms: u64
+    priv started_ms: Option<u64>
+    priv finished_ms: Option<u64>
+    priv worker: str
+}
+
+@derive(std.Json)
+priv struct JobDetails {
+    priv job: JobRow
+    priv state: str
+    priv data: str
+    priv return_value: str
+    priv parent: str
+    priv stacktrace: Vec<str>
+    priv logs: Vec<str>
+    priv log_count: u64
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { (std.time.wall_ns() / 1_000_000).to_u64() }
+
+/// The beginning of a text, marked if there is more.
+priv fn preview(text: str) -> str {
+    if text.len() <= PREVIEW_BYTES { return text.clone() }
+    let end = std.text.floor_char_boundary(text, PREVIEW_BYTES)
+    "${text[0..end]}…"
+}
+
+/// A value as text, or nothing for null.
+priv fn value_text(value: std.json.Value) -> str { if value is .Null { "" } else { value.encode() } }
+
+/// [[value_text]], spread over several lines.
+priv fn pretty(value: std.json.Value) -> str { if value is .Null { "" } else { std.json.encode_pretty(value) } }
+
+priv fn queue_row(connection: bullmq.Connection, prefix: str, name: str) -> QueueRow needs { bullmq.Redis } fails { bullmq.Error } {
+    let queue = open_queue(connection, prefix, name)?
+    let counts = queue.counts()?
+    let groups = queue.groups()?
+    let grouped: u64 = 0
+    for group in groups { grouped += group.waiting }
+    QueueRow {
+        name: name.clone()
+        paused: queue.is_paused()?
+        waiting: counts.waiting + counts.paused
+        prioritized: counts.prioritized
+        delayed: counts.delayed
+        waiting_children: counts.waiting_children
+        active: counts.active
+        completed: counts.completed
+        failed: counts.failed
+        grouped
+        groups: groups.len()
+    }
+}
+
+/// Only looks: the queue does not learn that it was opened.
+priv fn open_queue(connection: bullmq.Connection, prefix: str, name: str) -> bullmq.Queue needs { bullmq.Redis } fails { bullmq.Error } {
+    bullmq.Queue.on(connection, name, bullmq.QueueOptions { prefix: prefix.clone(), skip_meta_update: true })?
+}
+
+priv fn number(fields: Map<str, str>, name: str) -> Option<u64> {
+    (try std.num.parse_u64(fields.lookup_str(name) ?? "")).ok()
+}
+
+priv fn node_row(node: bullmq.RedisNode) -> NodeRow {
+    NodeRow {
+        address: node.address.clone()
+        role: if node.role is .Primary { "primary" } else { "replica" }
+        primary: node.primary.clone()
+        online: node.is_online
+        version: node.info.lookup_str("valkey_version") ?? node.info.lookup_str("redis_version") ?? ""
+        uptime_seconds: number(node.info, "uptime_in_seconds")
+        memory: number(node.info, "used_memory")
+        max_memory: number(node.info, "maxmemory")
+        commands_per_second: number(node.info, "instantaneous_ops_per_sec")
+        connections: number(node.info, "connected_clients")
+    }
+}
+
+priv fn client_row(client: bullmq.QueueClient) -> ClientRow {
+    ClientRow {
+        queue: client.queue.clone()
+        kind: if client.kind is .Worker { "worker" } else { "listener" }
+        name: client.name.clone()
+        address: client.fields.lookup_str("addr") ?? ""
+        connected_seconds: number(client.fields, "age")
+        idle_seconds: number(client.fields, "idle")
+    }
+}
+
+priv fn groups_of(queue: bullmq.Queue) -> Groups needs { bullmq.Redis, std.sys.Clock } fails { bullmq.Error } {
+    let all = queue.groups()?
+    let waiting: u64 = 0
+    let active: u64 = 0
+    for group in all {
+        waiting += group.waiting
+        active += group.active
+    }
+    all.sort_by_key({ group => (std.u64.MAX - group.waiting - group.active, group.id.clone()) })
+    let rows: Vec<GroupRow> = []
+    for group in all {
+        if rows.len() == GROUP_ROWS { break }
+        rows.push(group_row(group))
+    }
+    Groups { now_ms: now_ms(), groups: rows, count: all.len(), waiting, active }
+}
+
+priv fn group_row(group: bullmq.GroupInfo) -> GroupRow {
+    GroupRow {
+        id: group.id.clone()
+        status: match group.status {
+            .Idle => "idle",
+            .Waiting => "waiting",
+            .Maxed => "maxed",
+            .RateLimited => "rate-limited",
+            .Gathering => "gathering",
+            .Paused => "paused",
+        }
+        waiting: group.waiting
+        active: group.active
+        concurrency: group.concurrency
+        rate_limit: match group.rate_limit {
+            .Some(limit) => .Some(LimitRow { max: limit.max, duration_ms: limit.duration_ms }),
+            .None => .None,
+        }
+        until_ms: group.until_ms
+    }
+}
+
+priv fn job_row(job: bullmq.Job) -> JobRow {
+    JobRow {
+        id: job.id.clone()
+        name: job.name.clone()
+        data: preview(value_text(job.data))
+        group: job.options.group.id.clone()
+        progress: job.progress.clone()
+        return_value: preview(value_text(job.return_value))
+        failed_reason: preview(job.failed_reason)
+        attempts_made: job.attempts_made
+        attempts: job.options.attempts
+        priority: job.options.priority
+        added_ms: job.timestamp_ms
+        delay_ms: job.delay_ms
+        started_ms: job.processed_on_ms
+        finished_ms: job.finished_on_ms
+        worker: job.processed_by.clone()
+    }
+}
+
+priv fn job_details(queue: bullmq.Queue, id: str) -> Option<JobDetails> needs { bullmq.Redis } fails { bullmq.Error } {
+    let .Some(job) = queue.job(id)? else { return .None }
+    let logs = queue.job_logs(id, bullmq.Range { first: -200 })?
+    .Some(JobDetails {
+        job: job_row(job)
+        state: queue.job_state(id)?.key()
+        data: pretty(job.data)
+        return_value: pretty(job.return_value)
+        parent: job.parent_key.clone()
+        stacktrace: job.stacktrace.clone()
+        logs: logs.lines.clone()
+        log_count: logs.count
+    })
+}
+
+priv fn event_row(event: bullmq.QueueEvent) -> EventRow {
+    let (kind, detail): (str, str) = match event.kind {
+        .Added { name } => ("added", name.clone()),
+        .Waiting { previous } => ("waiting", if previous is .Unknown { "" } else { "was ${previous.key()}" }),
+        .WaitingChildren => ("waiting-children", ""),
+        .Delayed { .. } => ("delayed", ""),
+        .Active { .. } => ("active", ""),
+        .Progress(value) => ("progress", value_text(value)),
+        .Completed(value) => ("completed", value_text(value)),
+        .Failed { reason } => ("failed", reason.clone()),
+        .RetriesExhausted { attempts } => ("retries-exhausted", "after $attempts attempts"),
+        .Stalled => ("stalled", ""),
+        .Removed { previous } => ("removed", "was ${previous.key()}"),
+        .Duplicated => ("duplicated", ""),
+        .Deduplicated { deduplication_id, dropped_id } => ("deduplicated", "$dropped_id was dropped for $deduplication_id"),
+        .Drained => ("drained", ""),
+        .Paused => ("paused", ""),
+        .Resumed => ("resumed", ""),
+        .Cleaned { count } => ("cleaned", "$count jobs"),
+        .Other { name, .. } => (name.clone(), ""),
+    }
+    EventRow { id: event.id.clone(), job_id: event.job_id.clone(), kind, detail: preview(detail) }
+}

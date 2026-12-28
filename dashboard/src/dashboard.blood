@@ -1,0 +1,68 @@
+/// Shows on a web page what the queues of a Redis server are doing: who is
+/// connected, how groups take turns, and what running jobs report.
+///
+/// It only looks and changes nothing. There is no login, so it listens on this
+/// machine alone.
+namespace dashboard
+
+priv const DEFAULT_PORT: u16 = 3000
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
+        match try run() {
+            .Ok(_) => 0,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("dashboard: $e")
+                1
+            }
+        }
+    }
+}
+
+priv fn run() needs { bullmq.Redis, std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { Stopped } {
+    let port: u16 = match std.sys.Env.var("DASHBOARD_PORT") {
+        .Some(text) => std.num.parse_u16(text) ?? fail Stopped { reason: "DASHBOARD_PORT must be a port number, not `$text`" },
+        .None => DEFAULT_PORT,
+    }
+    let prefix = std.sys.Env.var("BULLMQ_PREFIX") ?? "bull"
+    if prefix.is_empty() || prefix.contains(":") { fail Stopped { reason: "BULLMQ_PREFIX must not be empty or contain a colon" } }
+    let options = connection_options()
+    let connection = try { bullmq.Redis.open(options)? } catch { e => fail Stopped { reason: "cannot reach Redis: $e" } }
+    defer bullmq.Redis.close(connection)
+    let listener = try { http.listen(port)? } catch { e => fail Stopped { reason: "cannot listen on port $port: $e" } }
+    defer std.sys.Net.close_quiet(move listener)
+    let signals = try { std.sys.Signals.open([.Int, .Term])? } catch { e => fail Stopped { reason: "$e" } }
+    defer signals.close() ?? ()
+    std.sys.Stdio.eprintln("http://localhost:$port shows the queues under `$prefix`")
+    provide { Dashboard.Live(connection, prefix) } {
+        try { http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })? } catch {
+            std.sys.IoError { kind, .. } => fail Stopped { reason: "cannot go on serving: $kind" },
+            // The routes are fixed, and the tests compile them.
+            _ => fail Stopped { reason: "conflicting routes" },
+        }
+    }
+}
+
+/// Why the dashboard could not start or go on.
+priv struct Stopped { priv reason: str }
+
+impl std.Show for Stopped {
+    fn show(x: Self, mut s: str) { s.push(x.reason) }
+}
+
+/// Reads where Redis is from the environment. Gives up soon, because the page
+/// asks again anyway.
+priv fn connection_options() -> bullmq.ConnectionOptions needs { std.sys.Env } {
+    let nodes: Vec<str> = []
+    for node in (std.sys.Env.var("REDIS_CLUSTER") ?? "").split(",") {
+        if !node.trim().is_empty() { nodes.push(node.trim().clone()) }
+    }
+    bullmq.ConnectionOptions {
+        url: std.sys.Env.var("REDIS_URL") ?? "redis://127.0.0.1:6379"
+        cluster_nodes: nodes
+        root_certificates: std.sys.Env.var("REDIS_CA") ?? ""
+        connect_timeout_ms: 2_000
+        response_timeout_ms: 5_000
+        reconnect: bullmq.Reconnect { max_retries: 1 }
+    }
+}

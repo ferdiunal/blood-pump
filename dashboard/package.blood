@@ -1,0 +1,11 @@
+/// A web page that shows what the queues of a Redis server are doing. Run it
+/// from this directory with `blood run dashboard.main`.
+Package {
+    name: "dashboard"
+    src: "src"
+    caps: [.Clock, .Fs, .Net, .Random, .Env, .Process, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bullmq", source: .Path { path: ".." }, caps: [.Clock, .Fs, .Net, .Random, .Env, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

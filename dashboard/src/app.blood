@@ -1,0 +1,162 @@
+/// Answers the page's requests.
+namespace dashboard
+
+@derive(Copy)
+pub struct Dashboard {}
+
+/// How long the list of queues is good for. Finding them takes a look at every
+/// key in Redis, so a slow search is repeated less often.
+priv const QUEUES_KEPT_MS: u64 = 5_000
+priv const QUEUES_KEPT_PER_SEARCH_MS: u64 = 20
+
+/// Lets the page load its own files and nothing else, so that nothing in a job
+/// can make it run or fetch anything.
+priv const PAGE_POLICY: str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+@derive(Copy)
+priv enum Route { Page, Style, Script, Overview, Groups, Observed, Jobs, Job }
+
+priv const ROUTES: [(str, Route); 8] = [
+    ("/", .Page)
+    ("/page.css", .Style)
+    ("/page.js", .Script)
+    ("/api/overview", .Overview)
+    ("/api/groups", .Groups)
+    ("/api/observed", .Observed)
+    ("/api/jobs", .Jobs)
+    ("/api/job", .Job)
+]
+
+/// The queues found last.
+priv struct Found {
+    priv names: Vec<str>
+    priv good_until_ms: u64
+}
+
+pub layer Dashboard.Live(connection: bullmq.Connection, prefix: str): http.App needs { bullmq.Redis, std.tasks.Tasks, std.sys.Clock } {
+    let found: std.sync.Shared<std.sync.Mutex<Found>> = std.sync.Shared.new_mutex<Found>(Found { names: [], good_until_ms: 0 })
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for i in 0..ROUTES.len() { b.add(.Get, ROUTES[i].0, i.to_u32())? }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if !is_for_this_machine(req.header("Host") ?? "") {
+            return http.Response.text(403, "Open this page as localhost.\n")
+        }
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let answer = match try answer_to(req, connection, prefix, found) {
+            .Ok(answer) => answer,
+            .Err(.InvalidConfig(reason)) => http.Response.error_json(400, "bad_request", reason),
+            .Err(e) => http.Response.error_json(502, "redis", "$e"),
+        }
+        answer
+            .with_header("Cache-Control", "no-store")
+            .with_header("Content-Security-Policy", PAGE_POLICY)
+            .with_header("X-Content-Type-Options", "nosniff")
+            .with_header("Referrer-Policy", "no-referrer")
+    }
+}
+
+/// Refuses other names for this machine. Otherwise a website could point its
+/// own name here and read the page through a visitor's browser.
+priv fn is_for_this_machine(host: str) -> bool {
+    let name = if host.starts_with("[") { host[0..(host.find("]") ?? 0) + 1] } else { host[0..host.find(":") ?? host.len()] }
+    name == "localhost" || name == "127.0.0.1" || name == "[::1]"
+}
+
+priv fn answer_to(req: http.Request, connection: bullmq.Connection, prefix: str, found: std.sync.Shared<std.sync.Mutex<Found>>) -> http.Response needs { bullmq.Redis, std.tasks.Tasks, std.sys.Clock } fails { bullmq.Error } {
+    let query = query_of(req)?
+    match ROUTES[req.route_id().to_u64()].1 {
+        .Page => http.Response.text(200, PAGE_HTML.clone()).with_content_type("text/html; charset=utf-8"),
+        .Style => http.Response.text(200, PAGE_CSS.clone()).with_content_type("text/css; charset=utf-8"),
+        .Script => http.Response.text(200, PAGE_JS.clone()).with_content_type("text/javascript; charset=utf-8"),
+        .Overview => http.Response.json(200, overview(connection, prefix, found)?),
+        .Groups => http.Response.json(200, groups_of(queue_in(query, connection, prefix)?)?),
+        .Observed => http.Response.json(200, observed(queue_in(query, connection, prefix)?, param(query, "after"))?),
+        .Jobs => http.Response.json(200, jobs(queue_in(query, connection, prefix)?, query)?),
+        .Job => match job_details(queue_in(query, connection, prefix)?, param(query, "id"))? {
+            .Some(details) => http.Response.json(200, details),
+            .None => http.Response.error_json(404, "not_found", "This job is gone."),
+        },
+    }
+}
+
+priv fn query_of(req: http.Request) -> Map<str, str> fails { bullmq.Error } {
+    let text = std.bytes.to_str(req.query()) ?? fail .InvalidConfig("The query is not UTF-8")
+    let query: Map<str, str> = Map.new()
+    let pairs = try { http.parse_query_pairs(text)? } catch { e => fail .InvalidConfig("$e") }
+    for (key, value) in pairs { query.insert(key.clone(), value.clone()) }
+    query
+}
+
+priv fn param(query: Map<str, str>, name: str) -> str { query.lookup_str(name) ?? "" }
+
+priv fn queue_in(query: Map<str, str>, connection: bullmq.Connection, prefix: str) -> bullmq.Queue needs { bullmq.Redis } fails { bullmq.Error } {
+    open_queue(connection, prefix, param(query, "queue"))?
+}
+
+priv fn overview(connection: bullmq.Connection, prefix: str, found: std.sync.Shared<std.sync.Mutex<Found>>) -> Overview needs { bullmq.Redis, std.tasks.Tasks, std.sys.Clock } fails { bullmq.Error } {
+    let nodes = [node_row(node) for node in bullmq.redis_nodes(connection)?]
+    // While a node is down, the others and what they hold are still shown.
+    let names = queue_names(connection, prefix, found)
+    let queues = std.tasks.par_map(names) { name =>
+        match try queue_row(connection, prefix, name) {
+            .Ok(row) => row,
+            .Err(e) => QueueRow { name: name.clone(), problem: "$e" },
+        }
+    }
+    let clients = (try bullmq.queue_clients(connection, prefix)).unwrap_or([])
+    Overview {
+        prefix: prefix.clone()
+        now_ms: now_ms()
+        queues
+        nodes
+        clients: [client_row(client) for client in clients]
+    }
+}
+
+/// The queues there are, or those found last if Redis cannot be searched.
+priv fn queue_names(connection: bullmq.Connection, prefix: str, found: std.sync.Shared<std.sync.Mutex<Found>>) -> Vec<str> needs { bullmq.Redis, std.sys.Clock } {
+    let started = now_ms()
+    let (known, is_good): (Vec<str>, bool) = std.sync.Shared.with_mutex(found) { mut found =>
+        (found.names.clone(), started < found.good_until_ms)
+    }
+    if is_good { return known }
+    let names = bullmq.queue_names(connection, prefix) ?? return known
+    let ended = now_ms()
+    let good_until_ms = ended + QUEUES_KEPT_MS + (ended - started) * QUEUES_KEPT_PER_SEARCH_MS
+    std.sync.Shared.with_mutex(found) { mut found => found = Found { names: names.clone(), good_until_ms } }
+    names
+}
+
+priv fn observed(queue: bullmq.Queue, after: str) -> Observed needs { bullmq.Redis, std.sys.Clock } fails { bullmq.Error } {
+    let running = queue.jobs([.Active], bullmq.Range { last: RUNNING_ROWS - 1 })?
+    Observed {
+        now_ms: now_ms()
+        running: [job_row(job) for job in running]
+        running_count: queue.counts()?.active
+        events: [event_row(event) for event in queue.recent_events(EVENT_ROWS, after)?]
+    }
+}
+
+/// Lists the jobs in the state `state`, or those waiting in the group `group`.
+priv fn jobs(queue: bullmq.Queue, query: Map<str, str>) -> Jobs needs { bullmq.Redis, std.sys.Clock } fails { bullmq.Error } {
+    let first = std.num.parse_u32(param(query, "first")) ?? 0
+    let range = bullmq.Range { first: first.to_i64(), last: first.to_i64() + JOB_ROWS - 1 }
+    let group = param(query, "group")
+    if !group.is_empty() {
+        let found = queue.group_jobs(group, range.first, range.last)?
+        return Jobs { now_ms: now_ms(), jobs: [job_row(job) for job in found], count: queue.group(group)?.waiting }
+    }
+    let state = bullmq.JobState.parse(param(query, "state"))
+    if state is .Unknown { fail .InvalidConfig("There is no such state") }
+    // The next jobs come first, and so do those that finished last.
+    range.ascending = !(state is .Completed || state is .Failed)
+    let counts = queue.counts()?
+    Jobs {
+        now_ms: now_ms()
+        jobs: [job_row(job) for job in queue.jobs([state], range)?]
+        count: if state is .Waiting { counts.waiting + counts.paused } else { counts.get(state) }
+    }
+}
