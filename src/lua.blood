@@ -4370,7 +4370,7 @@ return "unknown"
 priv const SCRIPT_GROUPS: Script = Script {
     name: "groups"
     keys: 1
-    sha: "55b61b6d7d2e95ff62876c54b411aa59b6cd397f"
+    sha: "d43e66f490132a636e8c173415c8dd0c5597628d"
     source: r#"--[[
   Groups, which BullMQ's own scripts know nothing about.
 
@@ -4542,6 +4542,9 @@ local function room(group, wanted, now, concurrency, max)
   end
   local used = tonumber(rcall("GET", limiterKey(group))) or 0
   local ttl = used > 0 and rcall("PTTL", limiterKey(group)) or 0
+  -- In its last instant the counter is still there. Counting on would leave the
+  -- next period without an end, and so without a limit.
+  if used > 0 and ttl <= 0 then rcall("DEL", limiterKey(group)) end
   if ttl > 0 and (used >= LIMITED_BY_HAND or (max > 0 and used >= max)) then
     rcall("ZADD", limitedKey, now + ttl, group)
     return 0
@@ -9279,7 +9282,7 @@ return 0
 priv const SCRIPT_TAKE_BATCH: Script = Script {
     name: "takeBatch"
     keys: 12
-    sha: "02f4d9f2f270c45576f686421965ac17bca05ee0"
+    sha: "f015d35075f5679930ed4e7a964137d104ddcc2e"
     source: r#"--[[
   Takes several jobs at once. This is not one of BullMQ's scripts, but it runs
   them, together with the one for groups, as a single step.
@@ -9465,6 +9468,9 @@ local function room(group, wanted, now, concurrency, max)
   end
   local used = tonumber(rcall("GET", limiterKey(group))) or 0
   local ttl = used > 0 and rcall("PTTL", limiterKey(group)) or 0
+  -- In its last instant the counter is still there. Counting on would leave the
+  -- next period without an end, and so without a limit.
+  if used > 0 and ttl <= 0 then rcall("DEL", limiterKey(group)) end
   if ttl > 0 and (used >= LIMITED_BY_HAND or (max > 0 and used >= max)) then
     rcall("ZADD", limitedKey, now + ttl, group)
     return 0

@@ -106,6 +106,22 @@ test "each group has its own rate limit" {
     }
 }
 
+test "a group's rate limit holds at the very end of each period" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        add_grouped(queue, "a", "a", 200)?
+        let worker = test_worker(queue, group: GroupLimits { rate_limit: RateLimit { max: 1, duration_ms: 10 } })?
+        defer worker.close()
+        let begun: u64 = 0
+        let started = now_ms()
+        while now_ms() - started < 500 {
+            if worker.try_next_job()? is .Some(_) { begun += 1 }
+        }
+        assert begun > 10 && begun <= (now_ms() - started) / 10 + 1
+    }
+}
+
 test "a processor can rate limit its group" {
     provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
         let queue = test_queue()?

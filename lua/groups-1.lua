@@ -169,6 +169,9 @@ local function room(group, wanted, now, concurrency, max)
   end
   local used = tonumber(rcall("GET", limiterKey(group))) or 0
   local ttl = used > 0 and rcall("PTTL", limiterKey(group)) or 0
+  -- In its last instant the counter is still there. Counting on would leave the
+  -- next period without an end, and so without a limit.
+  if used > 0 and ttl <= 0 then rcall("DEL", limiterKey(group)) end
   if ttl > 0 and (used >= LIMITED_BY_HAND or (max > 0 and used >= max)) then
     rcall("ZADD", limitedKey, now + ttl, group)
     return 0

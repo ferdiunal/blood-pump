@@ -438,6 +438,18 @@ priv fn pool_primaries(pools: Pools, connection: Connection) -> Vec<str> fails {
 priv fn pool_run_on(pools: Pools, connection: Connection, address: str, command: [redis.Arg]) -> redis.Value needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
     let (_, is_cluster) = known_primaries(pools, connection)?
     if !is_cluster { return pool_run(pools, connection, "", command)? }
-    let asked = with_client(pools, connection, address) { mut client => try client.cmd(command) }?
-    match move asked { .Ok(reply) => reply, .Err(e) => fail .Redis(e) }
+    let asked = try with_client(pools, connection, address) { mut client => try client.cmd(command) }
+    match move asked {
+        .Ok(.Ok(reply)) => reply,
+        .Ok(.Err(.Server(e))) => fail .Redis(.Server(e)),
+        .Ok(.Err(e)) => {
+            // Another node may have taken over, which `primaries` then knows.
+            let _ = try cluster_refresh(pools, connection)
+            fail .Redis(e)
+        }
+        .Err(e) => {
+            let _ = try cluster_refresh(pools, connection)
+            fail e
+        }
+    }
 }
