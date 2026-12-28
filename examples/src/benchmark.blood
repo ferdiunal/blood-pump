@@ -1,12 +1,16 @@
 /// Measures how fast jobs are added and processed:
-/// `blood run --release examples.benchmark.main -- [JOBS] [CONCURRENCY]`.
+/// `blood run --release examples.benchmark.main -- [JOBS] [CONCURRENCY] [JOB_MS]`.
+///
+/// The jobs do nothing, or wait for `JOB_MS` milliseconds each. `node/benchmark.mjs`
+/// does the same with BullMQ on Node.js.
 namespace examples.benchmark
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
         let jobs = (std.sys.Env.arg(0) ?? "").parse_u64() ?? 10_000
         let concurrency = (std.sys.Env.arg(1) ?? "").parse_u64() ?? 50
-        try { measure(std.num.max(jobs, 1), std.num.max(concurrency, 1))? } catch { e => {
+        let job_ms = (std.sys.Env.arg(2) ?? "").parse_u64() ?? 0
+        try { measure(std.num.max(jobs, 1), std.num.max(concurrency, 1), job_ms)? } catch { e => {
             examples.say("failed: $e")
             return 1
         } }
@@ -16,7 +20,7 @@ pub fn main() -> u8 {
 
 priv const BATCH: u64 = 1_000
 
-priv fn measure(jobs: u64, concurrency: u64) needs { bullmq.Redis, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { bullmq.Error } {
+priv fn measure(jobs: u64, concurrency: u64, job_ms: u64) needs { bullmq.Redis, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio } fails { bullmq.Error } {
     let queue = bullmq.Queue.open("benchmark", connection: examples.connection())?
     defer queue.close()
     queue.obliterate(force: true)?
@@ -35,10 +39,11 @@ priv fn measure(jobs: u64, concurrency: u64) needs { bullmq.Redis, std.tasks.Tas
     let done = std.sync.Atomic.new(0u64)
     started = std.sys.Clock.now()
     worker.run() { mut _job, _ =>
+        if job_ms > 0 { let _ = std.tasks.sleep(std.time.millis(job_ms.to_i64())) ?? () }
         if done.fetch_add(1, .SeqCst) + 1 == jobs { worker.stop() }
         .Ok(.Null)
     }?
-    report("processed with concurrency $concurrency", jobs, started)
+    report(if job_ms > 0 { "of $job_ms ms processed with concurrency $concurrency" } else { "processed with concurrency $concurrency" }, jobs, started)
     queue.obliterate(force: true)?
 }
 

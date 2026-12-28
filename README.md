@@ -1,3 +1,5 @@
+![blood-pump: a job queue on Redis, written entirely in Blood](assets/cover.png)
+
 # blood-pump
 
 A job queue on Redis for [Blood](https://github.com/anomalyco/blood) 0.0.25, written entirely in Blood. It speaks the same protocol as [BullMQ](https://bullmq.io): it runs BullMQ's own Lua scripts on the same keys, so Blood and Node.js programs can add, process and watch each other's jobs.
@@ -212,6 +214,37 @@ Redis runs one command at a time, so a busy queue is as fast as Redis gets throu
 - **Jobs that take 50 microseconds or more get a slot each**, as `concurrency` promises. A job that turns out slow among quick ones holds the others up for a few milliseconds at most.
 - **A lost reply does not strand a job.** If the connection breaks while jobs are being ended, the worker ends them again. If Redis had ended them already and handed out the next jobs, the worker finds those by its lock token and processes them. Without that, they would stay active until their locks expire, and count as stalled.
 
+## Benchmarks
+
+How many jobs a second one worker gets through, next to BullMQ 6.9 on Node.js 22. The jobs do nothing, so this is what the queue itself costs, not what a real workload reaches: a job that takes 50 ms is done 4,000 times a second at a concurrency of 200, whatever the queue.
+
+| | blood-pump | BullMQ on Node.js |
+|---|---:|---:|
+| Processing, concurrency 1 | 9,900 | 6,600 |
+| Processing, concurrency 10 | 18,800 | 19,100 |
+| Processing, concurrency 50 | 19,900 | 20,600 |
+| Processing, concurrency 200 | 21,500 | 20,600 |
+| Processing, concurrency 1,000 | 20,100 | 20,700 |
+| Jobs of 10 ms, concurrency 200 | 14,500 | 13,000 |
+| Adding in bulk, 1,000 jobs a call | 49,800 | 33,700 |
+
+These are medians of 3 to 8 runs, taken in turns, on a cloud machine with 4 virtual cores (Intel Xeon, 2.1 GHz) that also ran Redis 7.0. Single runs differ by 10% and more there. Only the first and the last row show a clear difference, and the jobs of 10 ms a small one; the rest are ties.
+
+- **From a concurrency of 10 on, Redis is the limit for both.** It runs one script at a time, and BullMQ's scripts take it about 50 microseconds a job. No client gets more than about 20,000 jobs a second out of this Redis. With this library it is busy 95 to 99% of the time at a concurrency of 10, with Node.js 87%.
+- **The worker itself** needs about 15 microseconds of CPU time a job, Node.js about 45.
+- **Adding jobs one at a time** from 50 tasks at once is not in the example. It came to 45,100 a second, and to 48,200 with Node.js.
+- **Redis on another machine**, as it is in most setups, has not been measured with this version.
+
+To repeat it, with a Redis server on localhost or at `REDIS_URL`:
+
+```sh
+cd examples
+blood run --release examples.benchmark.main -- 60000 10      # jobs, concurrency
+blood run --release examples.benchmark.main -- 20000 200 10  # jobs of 10 ms
+cd node && npm install bullmq
+node benchmark.mjs 60000 10
+```
+
 ## Know before you use it
 
 - **At least once:** a job whose worker dies, or cannot renew its lock, runs again. Make processors safe to repeat.
@@ -234,4 +267,4 @@ blood test
 
 ## Licence
 
-The scripts in `lua/`, except for the four of our own, and their copies in `src/lua.blood` are part of BullMQ and under its [MIT licence](lua/LICENSE).
+The scripts in `lua/`, except for the five of our own, and their copies in `src/lua.blood` are part of BullMQ and under its [MIT licence](lua/LICENSE).
