@@ -315,3 +315,17 @@ test "a job is removed with its children, unless one is being processed" {
         assert queue.counts()? == JobCounts {}
     }
 }
+
+test "a job can go without the queue's default" {
+    provide { std.sys.Host, Redis.Live } {
+        let queue = test_queue(delay_ms: 60_000, attempts: 3)?
+        defer destroy(queue)
+        let late = queue.add("late", 0u64)?
+        let soon = queue.add("soon", 0u64, without_default: [.Delay])?
+        assert queue.job_state(late.id)? is .Delayed && queue.job_state(soon.id)? is .Waiting
+        let stored = read_job(queue, soon.id)?.options
+        assert stored.delay_ms == 0 && stored.attempts == 3 && soon.options.without_default.is_empty()
+        let jobs = queue.add_bulk([BulkJob { name: "bulk", options: JobOptions { without_default: [.Delay, .Attempts] } }])?
+        assert queue.job_state(jobs[0].id)? is .Waiting && read_job(queue, jobs[0].id)?.options.attempts == 0
+    }
+}

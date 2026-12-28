@@ -77,6 +77,14 @@ let held = worker.held_job(job.id, token)?.get()?
 held.move_to_completed("done")?
 ```
 
+A queue can give defaults to its jobs. A job that wants none for an option says so, which is how it gets zero, `false` or no backoff:
+
+```blood
+let queue = bullmq.Queue.open("email", job: bullmq.JobOptions { delay_ms: 5_000, attempts: 3 })?
+let _ = queue.add("welcome", data)?                              // in five seconds, up to three times
+let _ = queue.add("reset", data, without_default: [.Delay])?     // now, up to three times
+```
+
 Run children before their parent, possibly in other queues:
 
 ```blood
@@ -87,6 +95,8 @@ let _ = flows.add(bullmq.FlowJob {
     children: [bullmq.FlowJob { name: "page", queue: "pages", data: bullmq.json(n) } for n in 1..5u64]
 })?
 ```
+
+`flows.add(flow, defaults)` takes defaults for the jobs of each queue in that call, by the queue's name.
 
 Repeat a job, here at nine on weekdays:
 
@@ -207,7 +217,6 @@ Redis runs one command at a time, so a busy queue is as fast as Redis gets throu
 - **Clusters:** all keys of a queue must be on one node. Use a prefix with a hash tag, such as `prefix: "{bull}"`, for queues, workers, flows and events alike.
 - **TLS:** version 1.3 only and without client certificates, which Blood's TLS package does not have. Blood's TLS has not been audited. Stopping an idle worker takes up to a second over TLS.
 - **Sentinel** is not supported.
-- **Defaults:** a job cannot set an option back to zero that its queue gives a default for, such as a delay of 0 where the default is 5 seconds. Zero means "not set".
 - **Lost connections:** a worker waits for Redis and goes on. Elsewhere, a command on a connection that broke fails, and the caller decides whether to repeat it. A connection left alone for 5 seconds is tested before use.
 - **Cron time zones** are read from the system's time zone database, which small container images may lack. UTC, the default, needs none.
 

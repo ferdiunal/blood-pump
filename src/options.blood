@@ -3,10 +3,15 @@ namespace bullmq
 /// The largest [[JobOptions.priority]]; zero is no priority at all.
 pub const MAX_PRIORITY: u64 = 2_097_151
 
+/// An option of a job that its queue can give a default for.
+@derive(Copy, Eq, Show)
+pub enum JobDefault { Delay, Priority, Attempts, Backoff, Lifo, RemoveOnComplete, RemoveOnFail, KeepLogs, StacktraceLimit, SizeLimit }
+
 /// How a job is queued and what happens when it finishes.
 ///
 /// A field left at its default takes the queue's default from
-/// [[QueueOptions.job]] when there is one.
+/// [[QueueOptions.job]] when there is one, unless
+/// [[JobOptions.without_default]] names it.
 @derive(Eq)
 pub struct JobOptions {
     pub delay_ms: u64 = 0
@@ -38,6 +43,10 @@ pub struct JobOptions {
     pub repeat: Option<RepeatOptions> = .None
     pub repeat_job_key: str = ""
     pub previous_run_ms: u64 = 0
+    /// Options that stay as they are here, whatever the queue's default. This
+    /// is how a job has no delay in a queue that delays by default:
+    /// `without_default: [.Delay]`.
+    pub without_default: Vec<JobDefault> = []
 }
 
 /// Makes the new job a child of one that is waiting for its children.
@@ -120,23 +129,32 @@ priv fn number_or(number: u64, fallback: u64) -> u64 {
     if number == 0 { fallback } else { number }
 }
 
-/// Fills the unset options of `job` from `defaults`.
+/// Fills the unset options of `job` from `defaults`, but for those that the job
+/// keeps as they are.
 ///
 /// Options tied to a single job, such as its id or parent, have no defaults.
 priv fn with_defaults(job: JobOptions, defaults: JobOptions) -> JobOptions {
+    let own = job.without_default
     JobOptions {
-        delay_ms: number_or(job.delay_ms, defaults.delay_ms)
-        priority: number_or(job.priority, defaults.priority)
-        attempts: number_or(job.attempts, defaults.attempts)
-        backoff: backoff_or(job.backoff, defaults.backoff)
-        lifo: job.lifo || defaults.lifo
-        remove_on_complete: removal_or(job.remove_on_complete, defaults.remove_on_complete)
-        remove_on_fail: removal_or(job.remove_on_fail, defaults.remove_on_fail)
-        keep_logs: number_or(job.keep_logs, defaults.keep_logs)
-        stacktrace_limit: number_or(job.stacktrace_limit, defaults.stacktrace_limit)
-        size_limit: number_or(job.size_limit, defaults.size_limit)
+        delay_ms: if own.contains(.Delay) { job.delay_ms } else { number_or(job.delay_ms, defaults.delay_ms) }
+        priority: if own.contains(.Priority) { job.priority } else { number_or(job.priority, defaults.priority) }
+        attempts: if own.contains(.Attempts) { job.attempts } else { number_or(job.attempts, defaults.attempts) }
+        backoff: if own.contains(.Backoff) { job.backoff.clone() } else { backoff_or(job.backoff, defaults.backoff) }
+        lifo: if own.contains(.Lifo) { job.lifo } else { job.lifo || defaults.lifo }
+        remove_on_complete: if own.contains(.RemoveOnComplete) { job.remove_on_complete } else { removal_or(job.remove_on_complete, defaults.remove_on_complete) }
+        remove_on_fail: if own.contains(.RemoveOnFail) { job.remove_on_fail } else { removal_or(job.remove_on_fail, defaults.remove_on_fail) }
+        keep_logs: if own.contains(.KeepLogs) { job.keep_logs } else { number_or(job.keep_logs, defaults.keep_logs) }
+        stacktrace_limit: if own.contains(.StacktraceLimit) { job.stacktrace_limit } else { number_or(job.stacktrace_limit, defaults.stacktrace_limit) }
+        size_limit: if own.contains(.SizeLimit) { job.size_limit } else { number_or(job.size_limit, defaults.size_limit) }
+        // What is left to fill later stays open; the rest has been decided.
+        without_default: own.clone()
         ..job.clone()
     }
+}
+
+/// [[with_defaults]] with nothing left to fill in afterwards.
+priv fn filled(job: JobOptions, defaults: JobOptions) -> JobOptions {
+    JobOptions { without_default: [], ..with_defaults(job, defaults) }
 }
 
 /// Applies BullMQ's client-side checks before anything reaches Redis.

@@ -81,7 +81,7 @@ pub fn Queue.add<T: std.Json>(queue: Queue, name: str, data: T, options: JobOpti
 }
 
 priv fn new_job(queue: Queue, name: str, data: str, options: JobOptions) -> NewJob needs { std.sys.Clock } fails { Error } {
-    let merged = with_defaults(options, queue.defaults)
+    let merged = filled(options, queue.defaults)
     check_job(name, data, merged)?
     NewJob {
         name: name.clone()

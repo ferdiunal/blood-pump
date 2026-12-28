@@ -123,6 +123,19 @@ test "queue defaults apply to the jobs of a flow" {
         assert read_job(queue, flow.job.id)?.options.attempts == 4
         assert read_job(queue, flow.children[0].job.id)?.options.attempts == 2
 
+        // A call can have defaults of its own, between the job's options and
+        // the producer's.
+        let mine: Map<str, JobOptions> = Map.new()
+        mine.insert(queue.name.clone(), JobOptions { attempts: 7, delay_ms: 60_000, without_default: [.Attempts] })
+        let third = flows.add(with_child(queue, FlowJob { name: "c", queue: queue.name.clone(), options: JobOptions { without_default: [.Delay] } }), mine)?
+        assert read_job(queue, third.job.id)?.options.attempts == 7 && read_job(queue, third.job.id)?.options.delay_ms == 60_000
+        assert read_job(queue, third.children[0].job.id)?.options.delay_ms == 0
+        let unset: Map<str, JobOptions> = Map.new()
+        unset.insert(queue.name.clone(), JobOptions { without_default: [.Attempts] })
+        let fourth = flows.add_bulk([leaf(queue, "bare")], unset)?
+        assert read_job(queue, fourth[0].job.id)?.options.attempts == 0
+        assert queue.remove(third.job.id)? && queue.remove(fourth[0].job.id)?
+
         // A producer can share a connection, such as the queue's.
         let shared = FlowProducer.on(queue.connection, prefix: TEST_PREFIX, defaults: defaults)?
         let alone = shared.add(leaf(queue, "alone"))?

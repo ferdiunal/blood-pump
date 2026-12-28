@@ -69,6 +69,20 @@ test "queue defaults fill only what the job leaves unset" {
     assert merged.job_id == "a"
 }
 
+test "a job can keep an option at zero against the queue's default" {
+    let defaults = JobOptions { delay_ms: 9, priority: 3, attempts: 5, backoff: .Fixed(3), lifo: true, remove_on_complete: .Immediate, keep_logs: 4 }
+    let plain = filled(JobOptions {}, defaults)
+    assert plain.delay_ms == 9 && plain.priority == 3 && plain.lifo && plain.backoff == .Fixed(3) && plain.remove_on_complete == .Immediate
+    let own = filled(JobOptions { priority: 1, without_default: [.Delay, .Backoff, .Lifo, .RemoveOnComplete] }, defaults)
+    assert own.delay_ms == 0 && own.backoff == .Immediate && !own.lifo && own.remove_on_complete == .Inherit
+    // The others take the default as before.
+    assert own.priority == 1 && own.attempts == 5 && own.keep_logs == 4
+    assert own.without_default.is_empty()
+    // What a job keeps, it keeps through every layer of defaults.
+    let twice = filled(with_defaults(JobOptions { without_default: [.Delay] }, JobOptions { priority: 2 }), defaults)
+    assert twice.delay_ms == 0 && twice.priority == 2 && twice.attempts == 5
+}
+
 priv fn refuses(options: JobOptions) -> bool { (try check_job("a", "{\"k\":1}", options)).is_err() }
 
 test "invalid jobs are refused before reaching Redis" {

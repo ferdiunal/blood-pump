@@ -81,7 +81,7 @@ pub fn Queue.upsert_scheduler(queue: Queue, id: str, options: SchedulerOptions) 
     let name = if options.name.is_empty() { id.clone() } else { options.name.clone() }
     let stored = repeat_json(repeat)
     stored.push("name", json_str(name))
-    let template = with_defaults(options.job, queue.defaults)
+    let template = filled(options.job, queue.defaults)
     let data = if options.data == .Null { "{}" } else { options.data.encode() }
     check_job(name, data, template)?
     refuse_max_size(template)?

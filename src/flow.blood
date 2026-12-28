@@ -73,14 +73,20 @@ pub fn FlowProducer.close(flows: FlowProducer) needs { Redis } { Redis.close(flo
 ///
 /// If the root turns out to exist already, the returned node has the id of the
 /// existing job.
-pub fn FlowProducer.add(flows: FlowProducer, flow: FlowJob) -> FlowNode needs { Redis, std.sys.Clock, std.sys.Random } fails { Error } {
-    let nodes = flows.add_bulk([flow.clone()])?
+///
+/// `defaults` are for the jobs of each queue in this call, by the queue's
+/// name. What a job says itself comes first, then these, then
+/// [[FlowProducerOptions.defaults]].
+pub fn FlowProducer.add(flows: FlowProducer, flow: FlowJob, defaults: Map<str, JobOptions> = Map.new()) -> FlowNode needs { Redis, std.sys.Clock, std.sys.Random } fails { Error } {
+    let nodes = flows.add_bulk([flow.clone()], defaults)?
     nodes.try_pop() ?? fail .JobNotFound(flow.name.clone())
 }
 
-/// Adds several flows in one transaction.
-pub fn FlowProducer.add_bulk(flows: FlowProducer, trees: [FlowJob]) -> Vec<FlowNode> needs { Redis, std.sys.Clock, std.sys.Random } fails { Error } {
+/// Adds several flows in one transaction, with `defaults` as for
+/// [[FlowProducer.add]].
+pub fn FlowProducer.add_bulk(producer: FlowProducer, trees: [FlowJob], defaults: Map<str, JobOptions> = Map.new()) -> Vec<FlowNode> needs { Redis, std.sys.Clock, std.sys.Random } fails { Error } {
     if trees.is_empty() { return [] }
+    let flows = producer.with_defaults(defaults)
     let plan = FlowPlan {}
     let nodes: Vec<FlowNode> = []
     for tree in trees {
@@ -111,6 +117,16 @@ pub fn FlowProducer.add_bulk(flows: FlowProducer, trees: [FlowJob]) -> Vec<FlowN
     nodes
 }
 
+/// The producer with the defaults of one call before its own.
+priv fn FlowProducer.with_defaults(flows: FlowProducer, defaults: Map<str, JobOptions>) -> FlowProducer {
+    if defaults.is_empty() { return flows.clone() }
+    let merged = flows.defaults.clone()
+    for (queue, options) in defaults.entries() {
+        merged.insert(queue.clone(), with_defaults(options, flows.defaults.lookup_str(queue) ?? JobOptions {}))
+    }
+    FlowProducer { defaults: merged, ..flows.clone() }
+}
+
 priv fn FlowProducer.prefix_of(flows: FlowProducer, flow: FlowJob) -> str {
     if flow.prefix.is_empty() { flows.prefix.clone() } else { flow.prefix.clone() }
 }
@@ -129,10 +145,7 @@ priv fn plan_job(flows: FlowProducer, mut plan: FlowPlan, flow: FlowJob, parent:
     let prefix = flows.prefix_of(flow)
     check_queue_name(flow.queue)?
     check_prefix(prefix)?
-    let options = match flows.defaults.lookup_str(flow.queue) {
-        .Some(defaults) => with_defaults(flow.options, defaults),
-        .None => flow.options.clone(),
-    }
+    let options = filled(flow.options, flows.defaults.lookup_str(flow.queue) ?? JobOptions {})
     let data = flow.data.encode()
     check_job(flow.name, data, options)?
     refuse_max_size(options)?
