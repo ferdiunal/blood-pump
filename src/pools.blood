@@ -9,8 +9,14 @@ priv struct IdleClient {
     /// The cluster node it leads to; empty outside a cluster.
     priv node: str
     priv epoch: u64
+    /// When it was last known to work, on the monotonic clock.
+    priv used_ns: u64
     priv client: redis.Client
 }
+
+/// Connections left alone for this long are tested before use, because servers
+/// and firewalls drop idle ones.
+priv const CHECK_AFTER_NS: u64 = 5_000_000_000
 
 priv struct Pool {
     priv serial: u64
@@ -137,6 +143,20 @@ priv fn take_idle_from(mut pool: Pool, node: str, mut stale: Vec<IdleClient>) ->
     .None
 }
 
+/// [[take_idle]], but testing a connection that may have been dropped.
+priv fn take_working(pools: Pools, connection: Connection, node: str) -> Option<IdleClient> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match take_idle(pools, connection, node) {
+        .Some(idle) => {
+            let rested_ns = std.sys.Clock.now().saturating_sub(idle.used_ns)
+            if rested_ns < CHECK_AFTER_NS || (try idle.client.cmd([.Str("PING")])).is_ok() { return .Some(move idle) }
+            // Losing one makes the others stale, so there is none left to try.
+            give_back(pools, connection, move idle)
+            .None
+        }
+        .None => .None,
+    }
+}
+
 /// Returns a connection for reuse, or closes it when it broke or its pool has
 /// been closed.
 priv fn give_back(pools: Pools, connection: Connection, move idle: IdleClient) needs { std.sys.Net, std.sys.Poll } {
@@ -206,7 +226,8 @@ priv fn connect_once(dial: Dial) -> redis.Client needs { std.sys.Net, std.sys.Dn
 
 priv fn is_worth_retrying(error: redis.Error) -> bool {
     match error {
-        .Io(_) | .Timeout(_) | .Closed => true,
+        // The server closing the connection shows as an unexpected end.
+        .Io(_) | .Timeout(_) | .Closed | .Protocol(.UnexpectedEof) => true,
         .Server(e) => e.is_loading(),
         _ => false,
     }
@@ -260,14 +281,15 @@ priv fn with_client<T>(
     std.sync.Shared.with(permits) { permits => permits.acquire(1) }
     defer std.sync.Shared.with(permits) { permits => permits.release(1) }
 
-    let idle = match take_idle(pools, connection, node) {
+    let idle = match take_working(pools, connection, node) {
         .Some(idle) => idle,
         .None => {
             let dial = dial_settings(pools, connection, node)?
-            IdleClient { node: node.clone(), epoch: dial.epoch, client: connect(dial)? }
+            IdleClient { node: node.clone(), epoch: dial.epoch, used_ns: 0, client: connect(dial)? }
         }
     }
     let result = body(mut idle.client)
+    idle.used_ns = std.sys.Clock.now()
     give_back(pools, connection, move idle)
     result
 }

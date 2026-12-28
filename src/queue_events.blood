@@ -1,0 +1,176 @@
+namespace bullmq
+
+pub struct QueueEventsOptions {
+    pub connection: ConnectionOptions = ConnectionOptions {}
+    pub prefix: str = "bull"
+    /// Start after this [[QueueEvent.id]], for example to continue where an
+    /// earlier listener stopped, or at `0` to read everything still stored.
+    /// Defaults to what happens from now on.
+    pub after: str = ""
+}
+
+/// Follows what happens to the jobs of a queue, whichever worker or client
+/// causes it.
+///
+/// ```blood
+/// let events = QueueEvents.open("emails")?
+/// defer events.close()
+/// while events.next()? is .Some(event) {
+///     if event.kind is .Failed { reason, .. } { report(event.job_id, reason) }
+/// }
+/// ```
+pub struct QueueEvents {
+    pub keys: Keys
+    pub connection: Connection
+    priv last_id: str
+    /// Read from Redis but not handed out yet, the newest first.
+    priv unread: Vec<QueueEvent>
+}
+
+pub struct QueueEvent {
+    /// Its place in the queue's stream of events. Starts with the Unix time in
+    /// milliseconds.
+    pub id: str
+    /// Empty for events that concern the queue.
+    pub job_id: str
+    pub kind: QueueEventKind
+}
+
+pub enum QueueEventKind {
+    Added { name: str }
+    /// `previous` is `.Unknown` when the event does not say.
+    Waiting { previous: JobState }
+    WaitingChildren
+    /// `due_ms` is the Unix time in milliseconds when the job will be ready.
+    Delayed { due_ms: u64 }
+    Active { previous: JobState }
+    Progress(std.json.Value)
+    Completed(std.json.Value)
+    /// The job has failed for good.
+    Failed { reason: str }
+    RetriesExhausted { attempts: u64 }
+    Stalled
+    Removed { previous: JobState }
+    /// A job with the same id existed already.
+    Duplicated
+    /// `dropped_id` was dropped or replaced because of this job.
+    Deduplicated { deduplication_id: str, dropped_id: str }
+    Drained
+    Paused
+    Resumed
+    Cleaned { count: u64 }
+    /// An event this version does not know.
+    Other { name: str, fields: Map<str, str> }
+}
+
+/// How long one read blocks. Longer waits are made of several.
+priv const EVENT_WAIT_MS: u64 = 5_000
+
+/// Most events to fetch at once.
+priv const EVENT_BATCH: u64 = 1_000
+
+pub fn QueueEvents.open(queue: str, options: QueueEventsOptions = QueueEventsOptions {}) -> QueueEvents needs { Redis } fails { Error } {
+    check_queue_name(queue)?
+    check_prefix(options.prefix)?
+    let keys = Keys { prefix: options.prefix.clone(), name: queue.clone() }
+    let connection = Redis.open(waiting_connection(options.connection, keys.client_name(":qe")))?
+    let last_id = if options.after.is_empty() {
+        match try newest_event(connection, keys) {
+            .Ok(id) => id,
+            .Err(e) => {
+                Redis.close(connection)
+                fail e
+            }
+        }
+    } else {
+        options.after.clone()
+    }
+    QueueEvents { keys, connection, last_id, unread: [] }
+}
+
+pub fn QueueEvents.close(events: QueueEvents) needs { Redis } { Redis.close(events.connection) }
+
+/// The id of the last event so far, so that none between now and the first
+/// read is missed.
+priv fn newest_event(connection: Connection, keys: Keys) -> str needs { Redis } fails { Error } {
+    let key = keys.key("events")
+    let entries = reply_items(Redis.run(connection, key, [.Str("XREVRANGE"), text_arg(key), .Str("+"), .Str("-"), .Str("COUNT"), .Str("1")])?)
+    if entries.is_empty() { return "0-0" }
+    reply_text(reply_items(entries[0].clone())[0]) ?? "0-0"
+}
+
+/// Waits for the next event.
+///
+/// Returns `.None` once `wait_ms` have passed or the surrounding task is
+/// cancelled. Without a limit it waits however long it takes. After a failure,
+/// calling it again continues with the event after the last one returned.
+pub fn QueueEvents.next(mut events: QueueEvents, wait_ms: Option<u64> = .None) -> Option<QueueEvent> needs { Redis, std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let started = now_ms()
+    let failures: u64 = 0
+    while events.unread.is_empty() {
+        if std.tasks.scope_cancelled() { return .None }
+        let block_ms = match wait_ms {
+            .Some(limit) => std.num.min(limit.saturating_sub(now_ms() - started), EVENT_WAIT_MS),
+            .None => EVENT_WAIT_MS,
+        }
+        match try read_events(mut events, block_ms) {
+            .Ok(_) => failures = 0,
+            .Err(e) => {
+                if std.tasks.scope_cancelled() { return .None }
+                failures += 1
+                if failures > 1 || !is_connection_error(e) { fail e }
+            }
+        }
+        if wait_ms is .Some(limit) {
+            if events.unread.is_empty() && now_ms() - started >= limit { return .None }
+        }
+    }
+    events.unread.try_pop()
+}
+
+/// Fetches what has happened since the last read, once all of that is used up.
+priv fn read_events(mut events: QueueEvents, block_ms: u64) needs { Redis, std.tasks.Tasks } fails { Error } {
+    let key = events.keys.key("events")
+    let command: Vec<redis.Arg> = [.Str("XREAD"), .Str("COUNT"), .Uint(EVENT_BATCH)]
+    // Blocking for zero milliseconds would mean for ever.
+    if block_ms > 0 { command.append_move([.Str("BLOCK"), .Uint(block_ms)]) }
+    command.append_move([.Str("STREAMS"), text_arg(key), text_arg(events.last_id)])
+    let streams = reply_items(blocking_command(events.connection, key, command, block_ms)?)
+    if streams.is_empty() { return }
+    let stream = reply_items(streams[0].clone())
+    if stream.len() < 2 { return }
+    for entry in reply_items(stream[1].clone()) {
+        let parts = reply_items(entry.clone())
+        if parts.len() < 2 { continue }
+        let id = reply_text(parts[0]) ?? ""
+        events.last_id = id.clone()
+        events.unread.push(event_from_fields(id, reply_hash(parts[1])))
+    }
+    events.unread.reverse()
+}
+
+priv fn event_from_fields(id: str, fields: Map<str, str>) -> QueueEvent {
+    let name = field(fields, "event")
+    let previous = JobState.parse(field(fields, "prev"))
+    let kind: QueueEventKind = match name {
+        "added" => .Added { name: field(fields, "name") },
+        "waiting" => .Waiting { previous },
+        "waiting-children" => .WaitingChildren,
+        "delayed" => .Delayed { due_ms: field_u64(fields, "delay") ?? 0 },
+        "active" => .Active { previous },
+        "progress" => .Progress(json_or_text(field(fields, "data"))),
+        "completed" => .Completed(json_or_text(field(fields, "returnvalue"))),
+        "failed" => .Failed { reason: field(fields, "failedReason") },
+        "retries-exhausted" => .RetriesExhausted { attempts: field_u64(fields, "attemptsMade") ?? 0 },
+        "stalled" => .Stalled,
+        "removed" => .Removed { previous },
+        "duplicated" => .Duplicated,
+        "deduplicated" => .Deduplicated { deduplication_id: field(fields, "deduplicationId"), dropped_id: field(fields, "deduplicatedJobId") },
+        "drained" => .Drained,
+        "paused" => .Paused,
+        "resumed" => .Resumed,
+        "cleaned" => .Cleaned { count: field_u64(fields, "count") ?? 0 },
+        _ => .Other { name, fields: fields.clone() },
+    }
+    QueueEvent { id: id.clone(), job_id: field(fields, "jobId"), kind }
+}

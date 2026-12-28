@@ -142,14 +142,8 @@ pub fn Worker.open(queue: str, options: WorkerOptions = WorkerOptions {}) -> Wor
     let id = try { std.Uuid.v4()?.text() } catch { e => fail .InvalidConfig("no randomness: $e") }
     let keys = Keys { prefix: options.prefix.clone(), name: queue.clone() }
     let connection = Redis.open(options.connection)?
-    let blocking = match try Redis.open(ConnectionOptions {
-        max_connections: 1
-        client_name: keys.client_name(if options.name.is_empty() { "" } else { ":w:${options.name}" })
-        // `pop_marker` limits the time itself, in a way that can be interrupted.
-        response_timeout_ms: 0
-        reconnect: Reconnect { max_retries: 0 }
-        ..options.connection.clone()
-    }) {
+    let client_name = keys.client_name(if options.name.is_empty() { "" } else { ":w:${options.name}" })
+    let blocking = match try Redis.open(waiting_connection(options.connection, client_name)) {
         .Ok(blocking) => blocking,
         .Err(e) => {
             Redis.close(connection)
@@ -327,18 +321,12 @@ priv fn wait_for_job(worker: Worker, timeout_ms: u64) needs { Redis, std.tasks.T
     }
 }
 
-/// Waits for a producer's marker, giving up on a server that does not answer.
+/// Waits for a producer's marker.
 priv fn pop_marker(worker: Worker, timeout_ms: u64) -> redis.Value needs { Redis, std.tasks.Tasks } fails { Error } {
     let marker = worker.keys.key("marker")
     // Redis takes zero, or what it rounds to that, as for ever.
     let seconds = std.num.max(timeout_ms, 2).to_f64() / 1000.0
-    let grace_ms = std.num.max(worker.options.connection.connect_timeout_ms, 1_000)
-    let result: Result<redis.Value, Error> = try {
-        with_timeout(std.time.millis((timeout_ms + grace_ms).to_i64())) {
-            try Redis.run(worker.blocking, marker, [.Str("BZPOPMIN"), text_arg(marker), .Float(seconds)])
-        }
-    } catch { std.tasks.Timeout {} => .Err(.Redis(.Timeout("waiting for jobs"))) }
-    result?
+    blocking_command(worker.blocking, marker, [.Str("BZPOPMIN"), text_arg(marker), .Float(seconds)], timeout_ms)?
 }
 
 /// Makes the driver look at the worker's state again.

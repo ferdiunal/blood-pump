@@ -1,0 +1,164 @@
+namespace bullmq
+
+priv fn test_events(queue: Queue, options: QueueEventsOptions = QueueEventsOptions {}) -> QueueEvents needs { std.sys.Env, Redis } fails { Error } {
+    QueueEvents.open(queue.name, QueueEventsOptions { connection: test_connection(), ..options.clone() })?
+}
+
+/// Everything that has happened, as `kind` or `kind:job`.
+priv fn labels(mut events: QueueEvents) -> Vec<str> needs { Redis, std.tasks.Tasks, std.sys.Clock } fails { Error } {
+    let seen: Vec<str> = []
+    while events.next(.Some(0))? is .Some(event) {
+        let name = match event.kind {
+            .Added { name } => "added $name",
+            .Waiting { previous } => if previous is .Unknown { "waiting" } else { "waiting after ${previous.key()}" },
+            .WaitingChildren => "waiting-children",
+            .Delayed { .. } => "delayed",
+            .Active { .. } => "active",
+            .Progress(value) => "progress ${value.encode()}",
+            .Completed(value) => "completed ${value.encode()}",
+            .Failed { reason } => "failed $reason",
+            .RetriesExhausted { attempts } => "retries-exhausted $attempts",
+            .Stalled => "stalled",
+            .Removed { previous } => "removed from ${previous.key()}",
+            .Duplicated => "duplicated",
+            .Deduplicated { deduplication_id, .. } => "deduplicated $deduplication_id",
+            .Drained => "drained",
+            .Paused => "paused",
+            .Resumed => "resumed",
+            .Cleaned { count } => "cleaned $count",
+            .Other { name, .. } => "other $name",
+        }
+        seen.push(if event.job_id.is_empty() { name } else { "$name:${event.job_id}" })
+    }
+    seen
+}
+
+test "events tell the story of a job" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let events = test_events(queue)?
+        defer events.close()
+        let worker = test_worker(queue)?
+        defer worker.close()
+        let _ = queue.add("mail", 0u64, attempts: 2)?
+        let _ = run_until(worker, 2) { mut job, ctx =>
+            if job.attempts_started == 1 { return .Err(.Failed("no")) }
+            let _ = try ctx.update_progress(mut job, 50u64)
+            .Ok(json("sent"))
+        }
+        let seen = labels(mut events)?
+        assert seen == [
+            "added mail:1"
+            "waiting:1"
+            "active:1"
+            "waiting after active:1"
+            "active:1"
+            "progress 50:1"
+            "completed \"sent\":1"
+            "drained"
+        ].to_vec()
+    }
+}
+
+test "events cover failures, delays, duplicates and removal" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let events = test_events(queue)?
+        defer events.close()
+        let _ = queue.add("a", 0u64, job_id: "x", delay_ms: 60_000)?
+        let _ = queue.add("a", 0u64, job_id: "x")?
+        read_job(queue, "x")?.remove()?
+        queue.pause()?
+        queue.resume()?
+        assert labels(mut events)? == ["added a:x", "delayed:x", "duplicated:x", "removed from delayed:x", "paused", "resumed"].to_vec()
+
+        let _ = queue.add("a", 0u64, job_id: "y", attempts: 1)?
+        let worker = test_worker(queue)?
+        defer worker.close()
+        let _ = run_until(worker, 1) { mut _job, _ => .Err(.Failed("bad")) }
+        let seen = labels(mut events)?
+        assert seen.contains("failed bad:y") && seen.contains("retries-exhausted 1:y")
+        assert queue.clean(.Failed)?.len() == 1 && labels(mut events)? == ["cleaned 1"].to_vec()
+    }
+}
+
+test "a listener can wait, give up and continue where another stopped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let first = test_events(queue)?
+        let started = now_ms()
+        let nothing = try first.next(.Some(60))
+        let _ = try queue.add("a", 0u64)
+        let added = try first.next()
+        first.close()
+        assert nothing is .Ok(.None) && now_ms() - started >= 60
+        let .Ok(.Some(event)) = added else { fail Error.JobNotFound("event") }
+        assert event.job_id == "1" && event.kind is .Added { .. }
+        let _ = queue.add("b", 0u64)?
+        let second = test_events(queue, after: event.id)?
+        defer second.close()
+        assert labels(mut second)? == ["waiting:1", "added b:2", "waiting:2"].to_vec()
+        let all = test_events(queue, after: "0")?
+        defer all.close()
+        assert labels(mut all)?.len() == 4
+    }
+}
+
+test "a listener wakes up as things happen, even after losing its connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let events = test_events(queue)?
+        defer events.close()
+        let started = now_ms()
+        scope {
+            let next: std.tasks.Task<bool, Error> = fork {
+                let _ = std.tasks.sleep(std.time.millis(50)) ?? ()
+                let clients = Redis.run(queue.connection, "", command("CLIENT LIST"))?
+                for line in (reply_text(clients) ?? "").split("\n") {
+                    if line.contains(":qe") && line.contains(queue.keys.client_name("")) {
+                        let id = line[3..line.find(" ") ?? 3].clone()
+                        let _ = Redis.run(queue.connection, "", command("CLIENT KILL ID $id"))?
+                    }
+                }
+                let _ = std.tasks.sleep(std.time.millis(50)) ?? ()
+                let _ = queue.add("late", 0u64)?
+                true
+            }
+            assert (try events.next()) is .Ok(.Some(_))
+            assert next.join() is .Ok(true)
+        }
+        assert now_ms() - started < 3000
+    }
+}
+
+test "cancelling the task around a listener ends its wait" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let events = test_events(queue)?
+        defer events.close()
+        let started = now_ms()
+        scope {
+            let token = std.tasks.scope_token()
+            let stop: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let _ = std.tasks.sleep(std.time.millis(50)) ?? ()
+                token.cancel()
+            }
+            assert (try events.next()) is .Ok(.None)
+            stop.join_ok()
+        }
+        assert now_ms() - started < 3000
+    }
+}
+
+test "unknown events are passed on" {
+    let fields: Map<str, str> = Map.new()
+    fields.insert("event", "future")
+    fields.insert("jobId", "9")
+    let event = event_from_fields("1-0", fields)
+    assert event.job_id == "9" && event.kind is .Other { name: "future", .. }
+}
