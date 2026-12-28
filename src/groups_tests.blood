@@ -265,3 +265,109 @@ test "jobs lost by their worker or taken away do not block their group" {
         assert queue.counts()? == JobCounts { completed: 2 } && queue.groups()?.is_empty()
     }
 }
+
+test "limits hold among several workers while jobs fail and wait" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let total: u64 = 240
+        let limit: u64 = 2
+        let _ = queue.add_bulk([BulkJob { name: "work", data: json(i), options: JobOptions {
+            // Jobs of group zero have none.
+            group: Group { id: if i % 6 == 0 { "" } else { "${i % 6}" }, priority: if i % 6 == 0 { 0 } else { i % 3 } }
+            delay_ms: if i % 7 == 0 { 20 } else { 0 }
+            attempts: 3
+            backoff: if i % 2 == 0 { .Immediate } else { .Fixed(10) }
+        } } for i in 0..total])?
+        let limits = GroupLimits { concurrency: limit }
+        let first = test_worker(queue, concurrency: 8, group: limits)?
+        defer first.close()
+        let second = test_worker(queue, concurrency: 8, group: limits)?
+        defer second.close()
+        let third = test_worker(queue, concurrency: 2, group: limits)?
+        defer third.close()
+        let running = std.sync.Mutex.new<Vec<u64>>([0, 0, 0, 0, 0, 0])
+        let exceeded = std.sync.Atomic.new(false)
+        let mixed = std.sync.Atomic.new(false)
+        let done = std.sync.Atomic.new(0u64)
+        scope {
+            let one: std.tasks.Task<(), Error> = fork { first.run() { mut job, _ => tracked(job, running, exceeded, done, limit) }? }
+            let two: std.tasks.Task<(), Error> = fork { second.run() { mut job, _ => tracked(job, running, exceeded, done, limit) }? }
+            let batches: std.tasks.Task<(), Error> = fork {
+                third.run_batches(BatchOptions { size: 4, group_affinity: true }) { mut batch, _ =>
+                    for i in 0..batch.jobs.len() {
+                        if batch.jobs[i].options.group.id != batch.jobs[0].options.group.id { mixed.store(true, .SeqCst) }
+                        if tracked(batch.jobs[i], running, exceeded, done, limit) is .Err(e) { batch.fail(i, e) }
+                    }
+                    .Ok(())
+                }?
+            }
+            while done.load(.SeqCst) < total { let _ = std.tasks.sleep(std.time.millis(10)) ?? () }
+            first.stop()
+            second.stop()
+            third.stop()
+            let ends = [one.join().is_ok(), two.join().is_ok(), batches.join().is_ok()]
+            assert ends == [true, true, true]
+        }
+        assert !exceeded.load(.SeqCst) && !mixed.load(.SeqCst)
+        let _ = std.sync.Mutex.into_inner(move running)
+        assert queue.counts()? == JobCounts { completed: total } && queue.groups()?.is_empty()
+        for name in ["admitted", "running", "rotation", "maxed", "limited", "gathering"] {
+            let key = queue.keys.key("blood:$name")
+            assert Redis.run(queue.connection, key.clone(), [.Str("EXISTS"), .Str(key)])? == .Int(0)
+        }
+    }
+}
+
+/// Fails the first attempt of some jobs, and notices when more than `limit` of a
+/// group run at once.
+priv fn tracked(job: Job, running: std.sync.Mutex<Vec<u64>>, exceeded: std.sync.Atomic<bool>, done: std.sync.Atomic<u64>, limit: u64) -> Result<std.json.Value, Error> needs { std.tasks.Tasks } {
+    let number = job.data.as_u64() ?? 0
+    let group = number % 6
+    let count: u64 = running.with { mut running =>
+        running[group] += 1
+        running[group]
+    }
+    if group > 0 && count > limit { exceeded.store(true, .SeqCst) }
+    let _ = std.tasks.sleep(std.time.millis(2)) ?? ()
+    running.with { mut running => running[group] -= 1 }
+    if number % 5 == 0 && job.attempts_made == 0 { return .Err(.Failed("again")) }
+    let _ = done.fetch_add(1, .SeqCst)
+    .Ok(.Null)
+}
+
+test "a scheduler can fill a group" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let options = JobOptions { group: Group { id: "a" } }
+        assert queue.pause_group("a")?
+        let _ = queue.upsert_scheduler("s", every_ms: 60_000, data: json(1u64), job: options.clone())?
+        // Any request for a job moves it to its group.
+        let worker = test_worker(queue)?
+        defer worker.close()
+        assert worker.try_next_job()? is .None && queue.group("a")?.waiting == 1
+        let again = queue.upsert_scheduler("s", every_ms: 60_000, data: json(2u64), job: options)?
+        assert worker.try_next_job()? is .None && queue.group("a")?.waiting == 1
+        assert read_job(queue, again.id)?.data == json(2u64)
+        assert queue.resume_group("a")?
+        let _ = run_until(worker, 1) { mut _job, _ => .Ok(.Null) }
+        assert queue.counts()? == JobCounts { completed: 1, delayed: 1 }
+        assert queue.remove_scheduler("s")?
+        let full = JobOptions { group: Group { id: "a", max_size: 1 } }
+        assert (try queue.upsert_scheduler("t", every_ms: 1000, job: full)) is .Err(.InvalidConfig(_))
+    }
+}
+
+test "a group can be emptied, and its jobs keep their priority" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        add_grouped(queue, "a", "a", 3)?
+        add_grouped(queue, "b", "b", 1)?
+        let job = read_job(queue, "4")?
+        assert (try job.change_priority(3)) is .Err(.InvalidConfig(_))
+        assert queue.remove_group("a")? == 3 && queue.remove_group("a")? == 0
+        assert queue.groups()?.len() == 1 && queue.group("b")?.waiting == 1 && queue.job("1")? is .None
+    }
+}

@@ -323,9 +323,11 @@ pub struct PriorityOptions {
     pub lifo: bool = false
 }
 
-/// Changes the priority of a job that has yet to run; zero is none.
+/// Changes the priority of a job that has yet to run; zero is none. Jobs in a
+/// [[Group]] keep theirs.
 pub fn Job.change_priority(mut job: Job, priority: u64, options: PriorityOptions = PriorityOptions {}) needs { Redis } fails { Error } {
     if priority > MAX_PRIORITY { fail .InvalidConfig("Priority should be between 0 and $MAX_PRIORITY") }
+    if is_grouped(job) { fail .InvalidConfig("The priority of a job in a group cannot be changed") }
     let keys = keys_of(job.keys, ["wait", "paused", "meta", "prioritized", "active", "pc", "marker"])
     let reply = run_script(job.connection, SCRIPT_CHANGE_PRIORITY, keys, [
         .Uint(priority),

@@ -96,7 +96,7 @@ pub fn Queue.add_bulk(queue: Queue, jobs: [BulkJob]) -> Vec<Job> needs { Redis, 
     let places: Vec<u64> = []
     for job in jobs {
         let new = new_job(queue, job.name, job.data.encode(), job.options)?
-        if new.options.group.max_size > 0 { fail .InvalidConfig("Group.max_size is not supported in bulk") }
+        refuse_max_size(new.options)?
         places.push(calls.len())
         calls.append_move(add_calls(queue.keys, new, add_kind(new.options)))
         added.push(new)
@@ -148,7 +148,8 @@ priv fn append_texts(mut args: Vec<redis.Arg>, texts: [str]) {
 
 /// Lists jobs in the given states, or in any when there are none.
 ///
-/// The range applies to each state separately.
+/// The range applies to each state separately. Jobs waiting in a [[Group]] are
+/// left out; see [[Queue.group_jobs]].
 pub fn Queue.jobs(queue: Queue, states: [JobState], range: Range = Range {}) -> Vec<Job> needs { Redis } fails { Error } {
     // Finds replacements for ids whose job is gone, in at most this many steps.
     let backfill: u64 = 5

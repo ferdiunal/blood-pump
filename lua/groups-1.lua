@@ -237,7 +237,7 @@ end
 --   concurrency    per group, or 0
 --   max, duration  rate limit per group, or 0
 --   queueMax       the worker's rate limit for the queue, or 0
---   least          0 for a single job, otherwise the smallest batch to take
+--   least          the smallest batch to take
 --   timeout        how long jobs wait at most for such a batch to fill, or 0
 --   single         '1' if all jobs of a batch must have the same group, or none.
 --                  Without that, `least` is only for jobs without a group.
@@ -267,19 +267,15 @@ function operations.next(jobId, token, wanted, now, concurrency, max, duration, 
   -- Jobs without a group go first.
   promote(now)
   local ready = rcall("ZCARD", prefix .. "prioritized") + rcall("ZCOUNT", delayedKey, 0, (now + 1) * 0x1000 - 1)
-  if least == 0 then
-    ready = ready + rcall("LLEN", waitKey)
+  local kept, run, group = sweep(math.max(wanted, least))
+  -- Jobs that were admitted before, but not taken.
+  if single and group ~= "" then return {{}, 0, 0, 0, math.min(wanted, run)} end
+  if single and run < kept then
+    ready = run
+  elseif kept < rcall("LLEN", waitKey) then
+    ready = kept
   else
-    local kept, run, group = sweep(math.max(wanted, least))
-    -- Jobs that were admitted before, but not taken.
-    if single and group ~= "" then return {{}, 0, 0, 0, math.min(wanted, run)} end
-    if single and run < kept then
-      ready = run
-    elseif kept < rcall("LLEN", waitKey) then
-      ready = kept
-    else
-      ready = ready + kept
-    end
+    ready = ready + kept
   end
   local short = ready > 0 and ready < least and overdue ~= "1"
   if not short and (ready >= wanted or (ready > 0 and single)) then
@@ -426,16 +422,26 @@ function operations.set(setting, group, value)
   return 1
 end
 
--- Takes a job that is about to be removed out of its group.
-function operations.forget(jobId)
+-- Moves a job from its group to the wait list, where BullMQ's scripts find it.
+local function expose(jobId)
   local group = groupOf(jobId)
-  -- Jobs of a scheduler cannot be removed.
-  if not group or rcall("HEXISTS", prefix .. jobId, "rjk") == 1 then return 0 end
-  if rcall("ZREM", jobsKey(group), jobId) == 0 then return 0 end
+  if not group or rcall("ZREM", jobsKey(group), jobId) == 0 then return 0 end
   if rcall("EXISTS", jobsKey(group)) == 0 then withdraw(group) end
-  -- So that it is removed as any other waiting job.
   rcall("LPUSH", waitKey, jobId)
   return 1
+end
+
+-- To be called before a job is removed.
+function operations.forget(jobId)
+  -- Jobs of a scheduler cannot be.
+  if rcall("HEXISTS", prefix .. jobId, "rjk") == 1 then return 0 end
+  return expose(jobId)
+end
+
+-- To be called before a scheduler is replaced, and with it its next job.
+function operations.reschedule(scheduler)
+  local due = rcall("ZSCORE", prefix .. "repeat", scheduler)
+  return due and expose("repeat:" .. scheduler .. ":" .. due) or 0
 end
 
 function operations.holds(jobId)

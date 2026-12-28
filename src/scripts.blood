@@ -35,11 +35,14 @@ priv fn run_script(connection: Connection, script: Script, keys: [str], move arg
 
 /// [[run_script]], failing on a negative reply.
 priv fn run_script_checked(connection: Connection, script: Script, keys: [str], move args: Vec<redis.Arg>) -> redis.Value needs { Redis } fails { Error } {
-    let reply = run_script(connection, script, keys, move args)?
+    checked(run_script(connection, script, keys, move args)?)?
+}
+
+priv fn checked(reply: redis.Value) -> redis.Value fails { Error } {
     if reply is .Int(code) {
         if code < 0 { fail Error.from_script_code(code) }
     }
-    reply
+    reply.clone()
 }
 
 /// A script to run together with others.

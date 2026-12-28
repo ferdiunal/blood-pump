@@ -763,7 +763,8 @@ pub fn Worker.set_concurrency(worker: Worker, concurrency: u64) {
 }
 
 /// Changes [[GroupLimits.concurrency]] for the jobs this worker starts from now
-/// on. Other workers of the queue keep theirs.
+/// on. Other workers of the queue keep theirs. A group that has reached the old
+/// limit notices once one of its jobs ends.
 pub fn Worker.set_group_concurrency(worker: Worker, concurrency: u64) {
     worker.group_concurrency.store(concurrency, .SeqCst)
     wake(worker)

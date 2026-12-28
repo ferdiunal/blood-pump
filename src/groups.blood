@@ -53,8 +53,7 @@ priv fn check_parked(reply: redis.Value, options: JobOptions) fails { Error } {
 @derive(Copy)
 priv struct Wanted {
     priv count: u64 = 1
-    /// Zero unless they are for a batch.
-    priv min_size: u64 = 0
+    priv min_size: u64 = 1
     priv timeout_ms: u64 = 0
     priv group_affinity: bool = false
     /// Take jobs without a group even if there are less than `min_size`.
@@ -230,6 +229,16 @@ pub fn Queue.grouped_count(queue: Queue) -> u64 needs { Redis } fails { Error } 
     let total: u64 = 0
     for group in queue.groups()? { total += group.waiting }
     total
+}
+
+/// Removes the jobs waiting in a group and returns how many there were. Those
+/// that have children in progress stay, as do the settings of the group.
+pub fn Queue.remove_group(queue: Queue, id: str) -> u64 needs { Redis } fails { Error } {
+    let removed: u64 = 0
+    for job in queue.group_jobs(id)? {
+        if job.remove()? { removed += 1 }
+    }
+    removed
 }
 
 /// The jobs waiting in a group, the next one first.

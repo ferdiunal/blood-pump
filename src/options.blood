@@ -157,6 +157,11 @@ priv fn check_job(name: str, data: str, options: JobOptions) fails { Error } {
     check_group(options)?
 }
 
+/// For all ways to add a job but [[Queue.add]].
+priv fn refuse_max_size(options: JobOptions) fails { Error } {
+    if options.group.max_size > 0 { fail .InvalidConfig("Group.max_size is only for Queue.add") }
+}
+
 priv fn check_group(options: JobOptions) fails { Error } {
     let group = options.group
     if group.id.is_empty() {

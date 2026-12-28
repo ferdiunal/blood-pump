@@ -84,9 +84,10 @@ pub fn Queue.upsert_scheduler(queue: Queue, id: str, options: SchedulerOptions) 
     let template = with_defaults(options.job, queue.defaults)
     let data = if options.data == .Null { "{}" } else { options.data.encode() }
     check_job(name, data, template)?
+    refuse_max_size(template)?
     let job = next_scheduled_job(id, template, repeat, next_ms, now)
     let keys = keys_of(queue.keys, ["repeat", "delayed", "wait", "paused", "meta", "prioritized", "marker", "id", "events", "pc", "active"])
-    let reply = run_script_checked(queue.connection, SCRIPT_ADD_JOB_SCHEDULER, keys, [
+    let args: Vec<redis.Arg> = [
         .Uint(next_ms),
         packed_json(stored.finish()),
         text_arg(id),
@@ -96,7 +97,14 @@ pub fn Queue.upsert_scheduler(queue: Queue, id: str, options: SchedulerOptions) 
         .Uint(now),
         .Str(key_prefix(queue.keys)),
         .Str(""),
+    ]
+    // The job to replace may be waiting in a group.
+    let replies = run_scripts(queue.connection, [
+        group_call(queue.keys, "reschedule", [text_arg(id)]),
+        ScriptCall { script: SCRIPT_ADD_JOB_SCHEDULER, keys, args },
     ])?
+    let _ = slot_reply(replies[0])?
+    let reply = checked(slot_reply(replies[1])?)?
     let parts = reply_items(reply)
     if parts.len() < 2 { fail .Redis(.TypeMismatch { expected: "a job id and its delay", got: "something else" }) }
     added_job(queue.connection, queue.keys, reply_text(parts[0]) ?? "", NewJob {

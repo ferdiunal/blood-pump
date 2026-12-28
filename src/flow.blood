@@ -127,6 +127,7 @@ priv fn plan_job(flows: FlowProducer, mut plan: FlowPlan, flow: FlowJob, parent:
     }
     let data = flow.data.encode()
     check_job(flow.name, data, options)?
+    refuse_max_size(options)?
     if parent is .Some(p) {
         if options.deduplication.keep_last_if_active {
             fail .InvalidConfig("keep_last_if_active is not supported for jobs with a parent")
