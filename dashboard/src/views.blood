@@ -13,9 +13,8 @@ priv const JOB_ROWS: i64 = 50
 priv const EVENT_ROWS: u64 = 100
 
 @derive(std.Json)
-priv struct Overview {
+pub struct Overview {
     priv prefix: str
-    priv now_ms: u64
     priv queues: Vec<QueueRow>
     priv nodes: Vec<NodeRow>
     priv clients: Vec<ClientRow>
@@ -67,7 +66,6 @@ priv struct ClientRow {
 
 @derive(std.Json)
 priv struct Observed {
-    priv now_ms: u64
     priv running: Vec<JobRow>
     /// How many jobs are running, although not all may be listed.
     priv running_count: u64
@@ -84,7 +82,6 @@ priv struct EventRow {
 
 @derive(std.Json)
 priv struct Groups {
-    priv now_ms: u64
     priv groups: Vec<GroupRow>
     /// How many groups there are, although not all may be listed.
     priv count: u64
@@ -111,7 +108,6 @@ priv struct LimitRow {
 
 @derive(std.Json)
 priv struct Jobs {
-    priv now_ms: u64
     priv jobs: Vec<JobRow>
     priv count: u64
 }
@@ -162,14 +158,13 @@ priv fn value_text(value: std.json.Value) -> str { if value is .Null { "" } else
 /// [[value_text]], spread over several lines.
 priv fn pretty(value: std.json.Value) -> str { if value is .Null { "" } else { std.json.encode_pretty(value) } }
 
-priv fn queue_row(connection: bullmq.Connection, prefix: str, name: str) -> QueueRow needs { bullmq.Redis } fails { bullmq.Error } {
-    let queue = open_queue(connection, prefix, name)?
+priv fn queue_row(queue: bullmq.Queue) -> QueueRow needs { bullmq.Redis } fails { bullmq.Error } {
     let counts = queue.counts()?
     let groups = queue.groups()?
     let grouped: u64 = 0
     for group in groups { grouped += group.waiting }
     QueueRow {
-        name: name.clone()
+        name: queue.name.clone()
         paused: queue.is_paused()?
         waiting: counts.waiting + counts.paused
         prioritized: counts.prioritized
@@ -181,6 +176,12 @@ priv fn queue_row(connection: bullmq.Connection, prefix: str, name: str) -> Queu
         grouped
         groups: groups.len()
     }
+}
+
+/// Every job that has not finished either runs, is not due yet, or waits: for a
+/// worker, for its group's turn, or for its children.
+priv fn level_of(row: QueueRow) -> Level {
+    Level { waiting: row.waiting + row.prioritized + row.grouped + row.waiting_children, active: row.active, delayed: row.delayed }
 }
 
 /// Only looks: the queue does not learn that it was opened.
@@ -218,7 +219,7 @@ priv fn client_row(client: bullmq.QueueClient) -> ClientRow {
     }
 }
 
-priv fn groups_of(queue: bullmq.Queue) -> Groups needs { bullmq.Redis, std.sys.Clock } fails { bullmq.Error } {
+priv fn groups_of(queue: bullmq.Queue) -> Groups needs { bullmq.Redis } fails { bullmq.Error } {
     let all = queue.groups()?
     let waiting: u64 = 0
     let active: u64 = 0
@@ -232,7 +233,7 @@ priv fn groups_of(queue: bullmq.Queue) -> Groups needs { bullmq.Redis, std.sys.C
         if rows.len() == GROUP_ROWS { break }
         rows.push(group_row(group))
     }
-    Groups { now_ms: now_ms(), groups: rows, count: all.len(), waiting, active }
+    Groups { groups: rows, count: all.len(), waiting, active }
 }
 
 priv fn group_row(group: bullmq.GroupInfo) -> GroupRow {

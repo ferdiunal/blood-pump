@@ -1,0 +1,212 @@
+/// How the numbers of a queue have changed.
+namespace dashboard
+
+/// A time to look back on, in equal steps.
+priv struct Span {
+    priv name: str
+    priv step_ms: u64
+    priv steps: u64
+    /// How many steps a point sums finished jobs up over, which makes for
+    /// calmer lines.
+    priv window: u64
+}
+
+priv const SPANS: [Span; 3] = [
+    Span { name: "5m", step_ms: 1_000, steps: 300, window: 10 }
+    Span { name: "1h", step_ms: 15_000, steps: 240, window: 4 }
+    Span { name: "24h", step_ms: 300_000, steps: 288, window: 3 }
+]
+
+/// How far back [[History]] goes.
+priv const HISTORY_MS: u64 = 86_400_000
+
+/// For how long the numbers seen last stand in for steps without a look.
+priv const HELD_MS: u64 = 10_000
+
+/// How many jobs there are that have not finished.
+@derive(Copy, std.Eq, std.Show)
+pub struct Level {
+    priv waiting: u64 = 0
+    priv active: u64 = 0
+    priv delayed: u64 = 0
+}
+
+/// What is known about one step.
+@derive(Copy)
+priv struct Step {
+    /// The step's number since 1970, because its place is used again later.
+    priv number: u64 = 0
+    priv completed: u64 = 0
+    priv failed: u64 = 0
+    /// At the end of the step.
+    priv level: Option<Level> = .None
+}
+
+/// The history of one queue.
+pub struct History {
+    /// For each of [[SPANS]], a ring of its last steps.
+    priv rings: Vec<Vec<Step>>
+    /// When levels were seen first and last. Zero for never.
+    priv first_seen_ms: u64 = 0
+    priv last_seen_ms: u64 = 0
+    priv last_level: Level = Level {}
+    /// Jobs that finished before this time may be missing.
+    priv complete_from_ms: u64 = 0
+}
+
+pub fn History.new() -> History {
+    // One more for the step that has not ended.
+    History { rings: [Vec.filled(span.steps + span.window + 1, Step {}) for span in SPANS] }
+}
+
+/// The place of a step in its ring, cleared if an older one was there.
+/// Nothing for steps that are too old to be shown again.
+priv fn place_of(mut ring: Vec<Step>, number: u64) -> Option<u64> {
+    let place = number % ring.len()
+    if ring[place].number > number { return .None }
+    if ring[place].number < number { ring[place] = Step { number } }
+    .Some(place)
+}
+
+/// Adds jobs that finished around `time_ms`.
+pub fn History.add_finished(mut history: History, time_ms: u64, completed: u64, failed: u64) {
+    for i in 0..SPANS.len() {
+        if place_of(mut history.rings[i], time_ms / SPANS[i].step_ms) is .Some(place) {
+            history.rings[i][place].completed += completed
+            history.rings[i][place].failed += failed
+        }
+    }
+}
+
+/// Notes how many jobs there are at `now_ms`.
+pub fn History.see(mut history: History, now_ms: u64, level: Level) {
+    let since = history.last_seen_ms
+    let is_near = since > 0 && now_ms > since && now_ms - since <= HELD_MS
+    for i in 0..SPANS.len() {
+        let number = now_ms / SPANS[i].step_ms
+        if is_near {
+            for missed in since / SPANS[i].step_ms + 1..number {
+                if place_of(mut history.rings[i], missed) is .Some(place) { history.rings[i][place].level = .Some(history.last_level) }
+            }
+        }
+        if place_of(mut history.rings[i], number) is .Some(place) { history.rings[i][place].level = .Some(level) }
+    }
+    if history.first_seen_ms == 0 { history.first_seen_ms = now_ms }
+    history.last_seen_ms = now_ms
+    history.last_level = level
+}
+
+/// Lines to draw: one value for each step that has ended, or none where it is
+/// not known.
+@derive(std.Json)
+pub struct Chart {
+    /// The end of the first step, and how long each takes.
+    priv from_ms: u64
+    priv step_ms: u64
+    /// Each point counts the jobs that finished in this time before it.
+    priv window_ms: u64
+    priv completed: Vec<Option<u64>>
+    priv failed: Vec<Option<u64>>
+    priv waiting: Vec<Option<u64>>
+    priv active: Vec<Option<u64>>
+    priv delayed: Vec<Option<u64>>
+    /// The next point as far as it goes: `window_ms` less `step_ms` before the
+    /// last point, and whatever came after it.
+    priv completed_now: u64
+    priv failed_now: u64
+    /// All jobs that finished in the time shown, including the step that has
+    /// not ended.
+    priv completed_total: u64
+    priv failed_total: u64
+    /// Jobs that finished before this time may be missing.
+    priv complete_from_ms: u64
+}
+
+/// Adds up the histories of several queues.
+pub struct Sums {
+    /// Which of [[SPANS]].
+    priv at: u64
+    /// The number of the step that has not ended.
+    priv current: u64
+    /// From before the first point, which needs them, up to `current`.
+    priv completed: Vec<u64>
+    priv failed: Vec<u64>
+    /// Of the steps shown.
+    priv levels: Vec<Option<Level>>
+    /// Without one of the queues a sum would be wrong.
+    priv is_unknown: Vec<bool>
+    priv complete_from_ms: u64
+}
+
+/// Nothing yet, for a chart over the span `SPANS[at]`.
+pub fn Sums.new(at: u64, now_ms: u64) -> Sums {
+    let span = SPANS[at]
+    Sums {
+        at
+        current: now_ms / span.step_ms
+        completed: Vec.filled(span.steps + span.window, 0u64)
+        failed: Vec.filled(span.steps + span.window, 0u64)
+        levels: [.None for _ in 0..span.steps]
+        is_unknown: Vec.filled(span.steps, false)
+        complete_from_ms: 0
+    }
+}
+
+pub fn Sums.add(mut sums: Sums, history: History) {
+    let first_seen = history.first_seen_ms / SPANS[sums.at].step_ms
+    let first_shown = sums.current - sums.levels.len()
+    let first = sums.current + 1 - sums.completed.len()
+    for i in 0..sums.completed.len() {
+        let number = first + i
+        let step = history.rings[sums.at][number % history.rings[sums.at].len()]
+        if step.number != number { step = Step {} }
+        sums.completed[i] += step.completed
+        sums.failed[i] += step.failed
+        if number < first_shown || number == sums.current { continue }
+        let shown = number - first_shown
+        match step.level {
+            .Some(level) => {
+                let sum = sums.levels[shown] ?? Level {}
+                sums.levels[shown] = .Some(Level { waiting: sum.waiting + level.waiting, active: sum.active + level.active, delayed: sum.delayed + level.delayed })
+            }
+            .None => if first_seen > 0 && number >= first_seen { sums.is_unknown[shown] = true },
+        }
+    }
+    sums.complete_from_ms = std.num.max(sums.complete_from_ms, history.complete_from_ms)
+}
+
+pub fn Sums.chart(sums: Sums) -> Chart {
+    let span = SPANS[sums.at]
+    let first = sums.current + 1 - sums.completed.len()
+    let chart = Chart {
+        from_ms: (sums.current - span.steps + 1) * span.step_ms
+        step_ms: span.step_ms
+        window_ms: span.window * span.step_ms
+        completed: []
+        failed: []
+        waiting: []
+        active: []
+        delayed: []
+        completed_now: sum_of(sums.completed[span.steps..sums.completed.len()])
+        failed_now: sum_of(sums.failed[span.steps..sums.failed.len()])
+        completed_total: sum_of(sums.completed[span.window - 1..sums.completed.len()])
+        failed_total: sum_of(sums.failed[span.window - 1..sums.failed.len()])
+        complete_from_ms: sums.complete_from_ms
+    }
+    for i in 0..span.steps {
+        let is_complete = (first + i) * span.step_ms >= sums.complete_from_ms
+        chart.completed.push(if is_complete { .Some(sum_of(sums.completed[i..i + span.window])) } else { .None })
+        chart.failed.push(if is_complete { .Some(sum_of(sums.failed[i..i + span.window])) } else { .None })
+        let level: Option<Level> = if sums.is_unknown[i] { .None } else { sums.levels[i] }
+        chart.waiting.push(level.map({ move level => level.waiting }))
+        chart.active.push(level.map({ move level => level.active }))
+        chart.delayed.push(level.map({ move level => level.delayed }))
+    }
+    chart
+}
+
+priv fn sum_of(numbers: [u64]) -> u64 {
+    let sum: u64 = 0
+    for number in numbers { sum += number }
+    sum
+}

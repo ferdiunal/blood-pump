@@ -5,34 +5,59 @@ priv fn test_queue(connection: bullmq.Connection) -> bullmq.Queue needs { bullmq
     bullmq.Queue.on(connection, "test ${std.Uuid.v4()?.text()}", bullmq.QueueOptions { prefix: "{test}" })?
 }
 
-/// Asks for JSON with the query `parameters`, a list of names and values.
-priv fn ask<T: std.Json>(path: str, parameters: [(str, str)]) -> T needs { http.App } fails { std.json.Bad } {
+/// A look at the queues with the prefix `{test}`.
+priv fn test_watch(connection: bullmq.Connection) -> Watch needs { bullmq.Redis, std.tasks.Tasks, std.sys.Clock } {
+    let watch = Watch.new(connection, "{test}")
+    look_at_all(watch)
+    watch
+}
+
+priv fn look_at_all(watch: Watch) needs { bullmq.Redis, std.tasks.Tasks, std.sys.Clock } {
+    let has_more = true
+    while has_more { has_more = watch.look() }
+    watch.look_at_servers()
+}
+
+priv fn call(watch: Watch, request: http.TestReq) -> http.TestRes needs { bullmq.Redis, std.tasks.Tasks, std.sys.Clock } {
+    provide { http.SseHub.None, Dashboard.Live(watch) } { http.call_exchange(request) }
+}
+
+/// `path` with the query `parameters`, a list of names and values.
+priv fn target(path: str, parameters: [(str, str)]) -> str {
     let target = path.clone()
     for (name, value) in parameters {
         target.push(if target.contains("?") { "&" } else { "?" })
         target.push("$name=")
         std.url.encode_form(mut target, value)
     }
-    let answer = http.call(.Get, target)
-    assert answer.status == 200 && answer.header("Cache-Control") == .Some("no-store")
-    std.json.decode<T>(text_of(answer))?
+    target
 }
 
-priv fn text_of(answer: http.Response) -> str {
-    match answer.body { .Text(text) => text.clone(), _ => "" }
+@derive(Copy, std.Json)
+priv struct Told<T> {
+    priv now_ms: u64
+    priv data: T
+}
+
+priv fn ask<T: std.Json>(watch: Watch, path: str, parameters: [(str, str)] = []) -> T needs { bullmq.Redis, std.tasks.Tasks, std.sys.Clock } fails { std.json.Bad, std.Malformed } {
+    let answer = call(watch, http.TestReq.get(target(path, parameters)))
+    assert answer.status == 200 && answer.header("Cache-Control") is .Some("no-store")
+    let told = std.json.decode<Told<T>>(answer.body_text()?)?
+    assert now_ms() - told.now_ms < 5_000
+    told.data
 }
 
 test "the page and its files are served" {
     provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
-        let connection = bullmq.Redis.open(connection_options())?
-        provide { Dashboard.Live(connection, "{test}") } {
-            for (path, kind) in [("/", "text/html"), ("/page.css", "text/css"), ("/page.js", "text/javascript")] {
-                let answer = http.call(.Get, path)
-                assert answer.status == 200 && (answer.header("Content-Type") ?? "").starts_with(kind)
-            }
-            assert http.call(.Get, "/nope").status == 404
-            assert http.call(.Post, "/api/overview").status == 405
+        let watch = Watch.new(bullmq.Redis.open(connection_options())?, "{test}")
+        defer watch.close()
+        for (path, kind) in [("/", "text/html"), ("/page.css", "text/css"), ("/page.js", "text/javascript")] {
+            let answer = call(watch, http.TestReq.get(path))
+            assert answer.status == 200 && (answer.content_type() ?? "").starts_with(kind)
+            assert (answer.header("Content-Security-Policy") ?? "") == PAGE_POLICY
         }
+        assert call(watch, http.TestReq.get("/nope")).status == 404
+        assert call(watch, http.TestReq.post("/api/overview")).status == 405
     }
 }
 
@@ -40,9 +65,10 @@ test "only this machine's own names are answered" {
     for host in ["localhost", "localhost:3000", "127.0.0.1:3000", "[::1]:3000"] { assert is_for_this_machine(host) }
     for host in ["", "example.com", "localhost.example.com:3000", "[::1", "192.168.0.7:3000"] { assert !is_for_this_machine(host) }
     provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
-        let connection = bullmq.Redis.open(connection_options())?
-        provide { Dashboard.Live(connection, "{test}") } {
-            assert http.call(.Get, "/api/overview", "Host: example.com").status == 403
+        let watch = Watch.new(bullmq.Redis.open(connection_options())?, "{test}")
+        defer watch.close()
+        for path in ["/api/overview", "/api/live?watch=overview"] {
+            assert call(watch, http.TestReq.get(path).host("example.com")).status == 403
         }
     }
 }
@@ -56,13 +82,44 @@ test "the overview counts the jobs of every queue without touching them" {
         let _ = queue.add("later", 0u64, delay_ms: 60_000)?
         for id in ["a", "a", "b"] { let _ = queue.add("n", 0u64, group: bullmq.Group { id: id.clone() })? }
         let before = queue.meta()?.other
-        provide { Dashboard.Live(connection, "{test}") } {
-            let overview = ask<Overview>("/api/overview", [])?
-            assert overview.prefix == "{test}" && !overview.nodes.is_empty() && overview.nodes[0].online
-            let row = overview.queues.find({ row => row.name == queue.name }).get()?
-            assert row.waiting == 3 && row.delayed == 1 && row.grouped == 3 && row.groups == 2 && !row.paused
-        }
+        let watch = test_watch(connection)
+        defer watch.close()
+        let overview = ask<Overview>(watch, "/api/overview")?
+        assert overview.prefix == "{test}" && !overview.nodes.is_empty() && overview.nodes[0].online
+        let row = overview.queues.find({ row => row.name == queue.name }).get()?
+        assert row.waiting == 3 && row.delayed == 1 && row.grouped == 3 && row.groups == 2 && !row.paused
+        assert level_of(row) == Level { waiting: 6, delayed: 1 }
         assert queue.meta()?.other == before
+    }
+}
+
+test "the history of a queue begins before anyone looked at it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
+        let connection = bullmq.Redis.open(connection_options())?
+        let queue = test_queue(connection)?
+        defer queue.obliterate(force: true) ?? ()
+        let worker = bullmq.Worker.open(queue.name, connection: connection_options(), prefix: "{test}")?
+        defer worker.close()
+        for i in 0..5u64 {
+            let _ = queue.add("n", i, remove_on_complete: .Immediate)?
+            let job = worker.try_next_job()?.get()?
+            if i < 3 { job.move_to_completed(i)? } else { job.move_to_failed("no")? }
+        }
+        let _ = queue.add("n", 0u64)?
+        let watch = test_watch(connection)
+        defer watch.close()
+        for span in ["5m", "1h", "24h"] {
+            let shown = ask<Chart>(watch, "/api/history", [("queue", queue.name.clone()), ("span", span.clone())])?
+            assert shown.completed_total == 3 && shown.failed_total == 2
+        }
+        // Looking again does not count anything twice.
+        let _ = try std.tasks.sleep(std.time.millis(1_100))
+        look_at_all(watch)
+        let shown = ask<Chart>(watch, "/api/history", [("queue", queue.name.clone()), ("span", "5m")])?
+        assert shown.completed_total == 3 && shown.completed[299] == .Some(3) && shown.failed[299] == .Some(2)
+        assert shown.waiting[299] == .Some(1) && shown.waiting[200] is .None
+        let all = ask<Chart>(watch, "/api/history", [("span", "5m")])?
+        assert all.completed_total >= 3 && all.failed_total >= 2
     }
 }
 
@@ -75,15 +132,15 @@ test "groups come with their limits, the longest first" {
         queue.set_group_rate_limit("ü&?", bullmq.RateLimit { max: 2, duration_ms: 1_000 })?
         for id in ["b", "ü&?", "ü&?"] { let _ = queue.add("n", 0u64, group: bullmq.Group { id: id.clone() })? }
         let _ = queue.pause_group("b")?
-        provide { Dashboard.Live(connection, "{test}") } {
-            let found = ask<Groups>("/api/groups", [("queue", queue.name.clone())])?
-            assert found.count == 2 && found.waiting == 3 && found.active == 0
-            assert found.groups[0].id == "ü&?" && found.groups[0].status == "waiting"
-            assert found.groups[0].concurrency == .Some(4) && found.groups[0].rate_limit is .Some(LimitRow { max: 2, duration_ms: 1000 })
-            assert found.groups[1].status == "paused" && found.groups[1].concurrency is .None
-            let jobs = ask<Jobs>("/api/jobs", [("queue", queue.name.clone()), ("group", "ü&?")])?
-            assert jobs.count == 2 && jobs.jobs.len() == 2 && jobs.jobs[0].group == "ü&?"
-        }
+        let watch = Watch.new(connection, "{test}")
+        defer watch.close()
+        let found = ask<Groups>(watch, "/api/groups", [("queue", queue.name.clone())])?
+        assert found.count == 2 && found.waiting == 3 && found.active == 0
+        assert found.groups[0].id == "ü&?" && found.groups[0].status == "waiting"
+        assert found.groups[0].concurrency == .Some(4) && found.groups[0].rate_limit is .Some(LimitRow { max: 2, duration_ms: 1000 })
+        assert found.groups[1].status == "paused" && found.groups[1].concurrency is .None
+        let jobs = ask<Jobs>(watch, "/api/jobs", [("queue", queue.name.clone()), ("group", "ü&?")])?
+        assert jobs.count == 2 && jobs.jobs.len() == 2 && jobs.jobs[0].group == "ü&?"
     }
 }
 
@@ -99,18 +156,16 @@ test "running jobs show their progress and what they have saved" {
         job.update_progress(40u64)?
         job.save_return_value(12u64)?
         let _ = job.log("half way")?
-        provide { Dashboard.Live(connection, "{test}") } {
-            let observed = ask<Observed>("/api/observed", [("queue", queue.name.clone())])?
-            assert observed.running_count == 1 && observed.running.len() == 1
-            let row = observed.running[0].clone()
-            assert row.progress.encode() == "40" && row.return_value == "12" && row.worker == "alpha"
-            assert row.data.ends_with("…") && row.data.len() < 400
-            assert observed.events[0].kind == "progress" && observed.events[0].detail == "40" && observed.events[0].job_id == job.id
-            let later = ask<Observed>("/api/observed", [("queue", queue.name.clone()), ("after", observed.events[0].id.clone())])?
-            assert later.events.is_empty()
-            let details = ask<JobDetails>("/api/job", [("queue", queue.name.clone()), ("id", job.id.clone())])?
-            assert details.state == "active" && details.data.len() == 402 && details.logs == ["half way"].to_vec()
-        }
+        let watch = Watch.new(connection, "{test}")
+        defer watch.close()
+        let observed = ask<Observed>(watch, "/api/observed", [("queue", queue.name.clone())])?
+        assert observed.running_count == 1 && observed.running.len() == 1
+        let row = observed.running[0].clone()
+        assert row.progress.encode() == "40" && row.return_value == "12" && row.worker == "alpha"
+        assert row.data.ends_with("…") && row.data.len() < 400
+        assert observed.events[0].kind == "progress" && observed.events[0].detail == "40" && observed.events[0].job_id == job.id
+        let details = ask<JobDetails>(watch, "/api/job", [("queue", queue.name.clone()), ("id", job.id.clone())])?
+        assert details.state == "active" && details.data.len() == 402 && details.logs == ["half way"].to_vec()
     }
 }
 
@@ -120,26 +175,97 @@ test "jobs come page by page" {
         let queue = test_queue(connection)?
         defer queue.obliterate(force: true) ?? ()
         for i in 0..60u64 { let _ = queue.add("n", i)? }
-        provide { Dashboard.Live(connection, "{test}") } {
-            let first = ask<Jobs>("/api/jobs", [("queue", queue.name.clone()), ("state", "waiting")])?
-            assert first.count == 60 && first.jobs.len() == 50 && first.jobs[0].id == "1"
-            let rest = ask<Jobs>("/api/jobs", [("queue", queue.name.clone()), ("state", "waiting"), ("first", "50")])?
-            assert rest.jobs.len() == 10 && rest.jobs[9].id == "60"
-        }
+        let watch = Watch.new(connection, "{test}")
+        defer watch.close()
+        let first = ask<Jobs>(watch, "/api/jobs", [("queue", queue.name.clone()), ("state", "waiting")])?
+        assert first.count == 60 && first.jobs.len() == 50 && first.jobs[0].id == "1"
+        let rest = ask<Jobs>(watch, "/api/jobs", [("queue", queue.name.clone()), ("state", "waiting"), ("first", "50")])?
+        assert rest.jobs.len() == 10 && rest.jobs[9].id == "60"
     }
 }
 
 test "mistakes and an unreachable server get an answer" {
     provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
         let connection = bullmq.Redis.open(connection_options())?
-        provide { Dashboard.Live(connection, "{test}") } {
-            for path in ["/api/groups", "/api/groups?queue=a:b", "/api/jobs?queue=a&state=none", "/api/jobs?queue=a&state=%ff", "/api/jobs?queue=%zz"] {
-                assert http.call(.Get, path).status == 400
-            }
-            assert http.call(.Get, "/api/job?queue=a&id=1").status == 404
-            bullmq.Redis.close(connection)
-            let answer = http.call(.Get, "/api/overview")
-            assert answer.status == 502 && text_of(answer).contains("redis")
+        let watch = test_watch(connection)
+        defer watch.close()
+        for path in [
+            "/api/groups", "/api/groups?queue=a:b", "/api/jobs?queue=a&state=none", "/api/jobs?queue=a&state=%ff", "/api/jobs?queue=%zz", "/api/history?span=2h",
+            "/api/live", "/api/live?watch=nothing", "/api/live?watch=live", "/api/live?watch=overview%0Adata:", "/api/live?watch=groups%3Fqueue%3D%25zz",
+        ] {
+            assert call(watch, http.TestReq.get(path)).status == 400
+        }
+        assert call(watch, http.TestReq.get("/api/job?queue=a&id=1")).status == 404
+        bullmq.Redis.close(connection)
+        let answer = call(watch, http.TestReq.get("/api/groups?queue=a"))
+        assert answer.status == 502 && answer.body_text()?.contains("\"problem\":{\"status\":502")
+        // What was seen before is still shown.
+        look_at_all(watch)
+        let overview = ask<Overview>(watch, "/api/overview")?
+        assert !overview.nodes.is_empty() && !overview.nodes[0].online
+    }
+}
+
+test "whoever watches is told at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
+        let connection = bullmq.Redis.open(connection_options())?
+        let queue = test_queue(connection)?
+        defer queue.obliterate(force: true) ?? ()
+        let watch = test_watch(connection)
+        defer watch.close()
+        provide { http.SseHub.Memory(http.SseHubConfig {}) } {
+            let took_ms = watch_while_adding(watch, queue)?
+            assert took_ms < 2_000
         }
     }
+}
+
+/// Watches the waiting jobs of `queue` over the network, and adds one. Returns
+/// how long it took to hear of that.
+priv fn watch_while_adding(watch: Watch, queue: bullmq.Queue) -> u64 needs { bullmq.Redis, http.SseHub, std.sys.Net, std.sys.Poll, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError } {
+    provide { Dashboard.Live(watch), http.WorkerLane.None, http.PipeLane.None, http.Ticker.None } {
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 100 })?
+        defer handle.release()
+        let port = server.port()
+        let took_ms: Option<u64> = .None
+        scope {
+            let token = std.tasks.scope_token()
+            let following: std.tasks.Task<(), std.tasks.NoError> = fork { watch.run() }
+            let reading: std.tasks.Task<Option<u64>, std.tasks.NoError> = fork {
+                let took_ms: Option<u64> = try hear_of_a_job(port, queue)
+                handle.shutdown()
+                took_ms
+            }
+            let served: Option<()> = try server.run()
+            token.cancel()
+            watch.wake()
+            following.join_ok()
+            took_ms = reading.join_ok()
+            assert served is .Some(_)
+        }
+        took_ms ?? std.u64.MAX
+    }
+}
+
+priv fn hear_of_a_job(port: u16, queue: bullmq.Queue) -> u64 needs { bullmq.Redis, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, bullmq.Error } {
+    let stream = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
+    defer std.sys.Net.close_quiet(move stream)
+    let topic = target("jobs", [("queue", queue.name.clone()), ("state", "waiting")])
+    std.sys.Net.send(stream, "GET ${target("/api/live", [("watch", topic.clone())])} HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+    let _ = read_until(stream, "\"count\":0")?
+    let _ = queue.add("n", 0u64)?
+    let started = now_ms()
+    assert read_until(stream, "\"count\":1")?.contains("event: $topic\n")
+    now_ms() - started
+}
+
+/// Reads up to and including `end`, or to the end of the stream.
+priv fn read_until(stream: std.os.Fd, end: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let read = std.bytes.Bytes.new()
+    let text = ""
+    while !text.contains(end) {
+        if std.sys.Net.recv(stream, mut read)? == 0 { fail std.sys.io(.BrokenPipe, "the stream has ended") }
+        text = std.bytes.to_str(read.view_of()) ?? ""
+    }
+    text
 }

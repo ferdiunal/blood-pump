@@ -1,0 +1,278 @@
+/// Follows what goes on in Redis, once for everyone who looks at the page.
+///
+/// It remembers what the queues look like and how that has changed, and sends
+/// each resource somebody watches whenever it is no longer the same.
+namespace dashboard
+
+/// The pause between two looks at the queues while somebody watches, and while
+/// nobody does. Looks that take long are further apart.
+priv const LOOK_MS: u64 = 200
+priv const LOOK_UNWATCHED_MS: u64 = 1_000
+priv const PAUSE_PER_LOOK: u64 = 2
+
+/// How often to ask for what no event tells, such as a rate limit's end.
+priv const ASK_ANYWAY_MS: u64 = 1_000
+
+/// The pause between two looks at the nodes and who is connected to them.
+priv const LOOK_AT_SERVERS_MS: u64 = 2_000
+
+/// How long the list of queues is good for. Finding them takes a look at every
+/// key in Redis, so a slow search is repeated less often.
+priv const QUEUES_KEPT_MS: u64 = 2_000
+priv const QUEUES_KEPT_PER_SEARCH_MS: u64 = 20
+
+/// Most events of a queue to count in one look.
+priv const EVENTS_PER_LOOK: u64 = 500
+
+pub struct Watch {
+    priv connection: bullmq.Connection
+    priv prefix: str
+    priv seen: std.sync.Mutex<Seen>
+    /// What somebody watches, by the path after `/api/`.
+    priv topics: std.sync.Mutex<Map<str, Topic>>
+    /// Holds an item while there may be something to send.
+    priv news: std.sync.Channel<()>
+}
+
+/// What Redis looked like last.
+priv struct Seen {
+    /// The queues in the order to show them, and until when that list is good.
+    priv names: Vec<str>
+    priv names_good_until_ms: u64
+    priv queues: Map<str, Followed>
+    priv nodes: Vec<NodeRow>
+    priv clients: Vec<ClientRow>
+}
+
+priv struct Followed {
+    priv row: QueueRow
+    priv row_read_ms: u64
+    /// The last event counted.
+    priv last_id: str
+    /// Goes up with every look that finds new events.
+    priv version: u64
+    priv history: History
+}
+
+priv struct Topic {
+    priv request: Asked
+    /// The JSON sent last, or empty if somebody has not got any yet.
+    priv sent: str
+    /// When that was made, and of which [[Followed.version]].
+    priv made_ms: u64
+    priv version: u64
+}
+
+pub fn Watch.new(connection: bullmq.Connection, prefix: str) -> Watch {
+    Watch {
+        connection
+        prefix: prefix.clone()
+        seen: std.sync.Mutex.new(Seen { names: [], names_good_until_ms: 0, queues: Map.new(), nodes: [], clients: [] })
+        topics: std.sync.Mutex.new<Map<str, Topic>>(Map.new())
+        news: std.sync.Channel.new<()>(1)
+    }
+}
+
+/// Leaves the connection open.
+pub fn Watch.close(move watch: Watch) {
+    let Watch { news, seen, topics, .. } = move watch
+    let _ = std.sync.Mutex.into_inner(move seen)
+    let _ = std.sync.Mutex.into_inner(move topics)
+    std.sync.Channel.release(move news)
+}
+
+/// Looks and sends until the surrounding task is cancelled.
+pub fn Watch.run(watch: Watch) needs { bullmq.Redis, http.SseHub, std.tasks.Tasks, std.sys.Clock } {
+    scope {
+        let queues: std.tasks.Task<(), std.tasks.NoError> = fork {
+            while !std.tasks.scope_cancelled() {
+                let started = now_ms()
+                let has_more = watch.look()
+                watch.wake()
+                let took = now_ms() - started
+                let is_watched = watch.topics.with { mut topics => !topics.is_empty() }
+                let least = if is_watched { LOOK_MS } else { LOOK_UNWATCHED_MS }
+                pause(if has_more { took } else { std.num.max(least, took * PAUSE_PER_LOOK) })
+            }
+        }
+        let servers: std.tasks.Task<(), std.tasks.NoError> = fork {
+            while !std.tasks.scope_cancelled() {
+                watch.look_at_servers()
+                watch.wake()
+                pause(LOOK_AT_SERVERS_MS)
+            }
+        }
+        while !std.tasks.scope_cancelled() {
+            let _ = watch.news.recv_timeout(ASK_ANYWAY_MS * 1_000_000)
+            watch.send_news()
+        }
+        queues.join_ok()
+        servers.join_ok()
+    }
+}
+
+/// Returns early if the task is cancelled.
+priv fn pause(ms: u64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(ms.to_i64())) }
+
+/// Has what there is to send looked for soon.
+pub fn Watch.wake(watch: Watch) { let _ = watch.news.try_send(()) }
+
+/// Sends the resource to `conn` now and whenever it changes.
+pub fn Watch.subscribe(watch: Watch, conn: http.ConnId, topic: str, request: Asked) -> bool needs { http.SseHub } {
+    if !http.SseHub.subscribe(conn, topic) { return false }
+    watch.topics.with { mut topics => topics.insert(topic.clone(), Topic { request: request.clone(), sent: "", made_ms: 0, version: 0 }) }
+    watch.wake()
+    true
+}
+
+/// Looks at every queue once. Whether some have more events to count.
+pub fn Watch.look(watch: Watch) -> bool needs { bullmq.Redis, std.tasks.Tasks, std.sys.Clock } {
+    let names = watch.find_queues()
+    let started = now_ms()
+    let last: Vec<(str, str, bool)> = watch.seen.with { mut seen =>
+        [match seen.queues.get_view(name) {
+            .Some(followed) => (name.clone(), followed.last_id.clone(), started - followed.row_read_ms >= ASK_ANYWAY_MS),
+            .None => (name.clone(), "${started - HISTORY_MS}", true),
+        } for name in names]
+    }
+    let looks = std.tasks.par_map(last) { last => try look_at(watch.connection, watch.prefix, last.0, last.1, last.2) }
+    let ended = now_ms()
+    let has_more = false
+    let has_turned = false
+    watch.seen.with { mut seen =>
+        for i in 0..last.len() {
+            let (name, last_id, _) = last[i].clone()
+            let followed = seen.queues.remove(name) ?? Followed { row: QueueRow { name: name.clone() }, row_read_ms: 0, last_id, version: 0, history: History.new() }
+            let was_readable = followed.row.problem.is_empty()
+            match looks[i] {
+                .Ok(look) => {
+                    for count in look.finished.counts { followed.history.add_finished(count.time_ms, count.completed, count.failed) }
+                    followed.history.complete_from_ms = std.num.max(followed.history.complete_from_ms, look.finished.missing_until_ms)
+                    if look.finished.last_id != followed.last_id { followed.version += 1 }
+                    followed.last_id = look.finished.last_id.clone()
+                    if look.row is .Some(row) {
+                        followed.row = row.clone()
+                        followed.row_read_ms = started
+                    }
+                    followed.history.see(ended, level_of(followed.row))
+                    if look.finished.has_more { has_more = true }
+                }
+                .Err(e) => {
+                    followed.row = QueueRow { name: name.clone(), problem: "$e" }
+                    followed.row_read_ms = 0
+                }
+            }
+            if was_readable != followed.row.problem.is_empty() { has_turned = true }
+            seen.queues.insert(name, followed)
+        }
+    }
+    // A node has probably gone or come back.
+    if has_turned { watch.look_at_servers() }
+    has_more
+}
+
+priv struct Look {
+    priv finished: bullmq.FinishedCounts
+    /// Nothing if no event says that it has changed.
+    priv row: Option<QueueRow>
+}
+
+priv fn look_at(connection: bullmq.Connection, prefix: str, name: str, last_id: str, is_due: bool) -> Look needs { bullmq.Redis } fails { bullmq.Error } {
+    let queue = open_queue(connection, prefix, name)?
+    let finished = queue.finished_since(last_id, 1_000, EVENTS_PER_LOOK)?
+    let row: Option<QueueRow> = if is_due || finished.last_id != last_id { .Some(queue_row(queue)?) } else { .None }
+    Look { finished, row }
+}
+
+/// The queues there are, or those found last if Redis cannot be searched.
+priv fn Watch.find_queues(watch: Watch) -> Vec<str> needs { bullmq.Redis, std.sys.Clock } {
+    let started = now_ms()
+    let (known, is_good): (Vec<str>, bool) = watch.seen.with { mut seen => (seen.names.clone(), started < seen.names_good_until_ms) }
+    if is_good { return known }
+    let names = bullmq.queue_names(watch.connection, watch.prefix) ?? return known
+    let ended = now_ms()
+    watch.seen.with { mut seen =>
+        for name in known {
+            if !names.contains(name) { let _ = seen.queues.remove(name) }
+        }
+        seen.names = names.clone()
+        seen.names_good_until_ms = ended + QUEUES_KEPT_MS + (ended - started) * QUEUES_KEPT_PER_SEARCH_MS
+    }
+    names
+}
+
+/// Looks at the nodes and who is connected.
+pub fn Watch.look_at_servers(watch: Watch) needs { bullmq.Redis } {
+    let nodes = try bullmq.redis_nodes(watch.connection)
+    let clients = (try bullmq.queue_clients(watch.connection, watch.prefix)).unwrap_or([])
+    watch.seen.with { mut seen =>
+        match nodes {
+            .Ok(nodes) => seen.nodes = [node_row(node) for node in nodes],
+            .Err(_) => for i in 0..seen.nodes.len() { seen.nodes[i].online = false },
+        }
+        seen.clients = [client_row(client) for client in clients]
+    }
+}
+
+pub fn Watch.overview(watch: Watch) -> Overview {
+    watch.seen.with { mut seen =>
+        let queues: Vec<QueueRow> = []
+        for name in seen.names {
+            if seen.queues.get_view(name) is .Some(followed) { queues.push(followed.row.clone()) }
+        }
+        Overview { prefix: watch.prefix.clone(), queues, nodes: seen.nodes.clone(), clients: seen.clients.clone() }
+    }
+}
+
+/// How the numbers of a queue have changed, or of all of them if `name` is
+/// empty, over the span `SPANS[at]`.
+pub fn Watch.chart(watch: Watch, name: str, at: u64, now_ms: u64) -> Chart {
+    let sums = Sums.new(at, now_ms)
+    watch.seen.with { mut seen =>
+        for each in seen.names {
+            if name.is_empty() || name == each {
+                if seen.queues.get_view(each) is .Some(followed) { sums.add(followed.history) }
+            }
+        }
+    }
+    sums.chart()
+}
+
+/// Sends what has changed to those who watch it.
+priv fn Watch.send_news(watch: Watch) needs { bullmq.Redis, http.SseHub, std.tasks.Tasks, std.sys.Clock } {
+    let now = now_ms()
+    let versions: Map<str, u64> = Map.new()
+    watch.seen.with { mut seen =>
+        seen.queues.for_each { name, followed => versions.insert(name.clone(), followed.version) }
+    }
+    // What is known here already does not have to wait for Redis.
+    let known: Vec<(str, Asked)> = []
+    let asked: Vec<(str, Asked)> = []
+    watch.topics.with { mut topics =>
+        topics.retain { name, _ => http.SseHub.subscriber_count(name) > 0 }
+        topics.for_each_mut { name, mut topic =>
+            let version = versions.lookup_str(topic.request.queue()) ?? 0
+            if topic.request.is_known() {
+                known.push((name.clone(), topic.request.clone()))
+            } else if topic.sent.is_empty() || topic.version != version || now - topic.made_ms >= ASK_ANYWAY_MS {
+                topic.version = version
+                topic.made_ms = now
+                asked.push((name.clone(), topic.request.clone()))
+            }
+        }
+    }
+    for (name, request) in known { watch.send(name, answer(watch, request)) }
+    std.tasks.par_for(asked) { asked => watch.send(asked.0, answer(watch, asked.1)) }
+}
+
+/// Sends `answer` unless it is what everyone has got already.
+priv fn Watch.send(watch: Watch, name: str, answer: Answer) needs { http.SseHub, std.sys.Clock } {
+    let is_new = false
+    watch.topics.with { mut topics =>
+        let _ = topics.modify(name) { mut topic =>
+            is_new = topic.sent != answer.json
+            topic.sent = answer.json.clone()
+        }
+    }
+    if is_new { let _ = http.SseHub.publish(name, http.SseFrame { event: name.clone(), data: answer.text(now_ms()) }) }
+}

@@ -19,7 +19,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn run() needs { bullmq.Redis, std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { Stopped } {
+priv fn run() needs { bullmq.Redis, std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals } fails { Stopped } {
     let port: u16 = match std.sys.Env.var("DASHBOARD_PORT") {
         .Some(text) => std.num.parse_u16(text) ?? fail Stopped { reason: "DASHBOARD_PORT must be a port number, not `$text`" },
         .None => DEFAULT_PORT,
@@ -29,16 +29,35 @@ priv fn run() needs { bullmq.Redis, std.tasks.Tasks, std.sys.Env, std.sys.Stdio,
     let options = connection_options()
     let connection = try { bullmq.Redis.open(options)? } catch { e => fail Stopped { reason: "cannot reach Redis: $e" } }
     defer bullmq.Redis.close(connection)
-    let listener = try { http.listen(port)? } catch { e => fail Stopped { reason: "cannot listen on port $port: $e" } }
-    defer std.sys.Net.close_quiet(move listener)
     let signals = try { std.sys.Signals.open([.Int, .Term])? } catch { e => fail Stopped { reason: "$e" } }
     defer signals.close() ?? ()
-    std.sys.Stdio.eprintln("http://localhost:$port shows the queues under `$prefix`")
-    provide { Dashboard.Live(connection, prefix) } {
-        try { http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })? } catch {
-            std.sys.IoError { kind, .. } => fail Stopped { reason: "cannot go on serving: $kind" },
-            // The routes are fixed, and the tests compile them.
-            _ => fail Stopped { reason: "conflicting routes" },
+    let watch = Watch.new(connection, prefix)
+    defer watch.close()
+    try {
+        provide { http.SseHub.Memory(http.SseHubConfig {}) } { serve(watch, port, signals)? }
+    } catch {
+        std.sys.IoError { kind, .. } => fail Stopped { reason: "cannot serve: $kind" },
+        Stopped { reason } => fail Stopped { reason: reason.clone() },
+        // The routes are fixed, and the tests compile them.
+        _ => fail Stopped { reason: "conflicting routes" },
+    }
+}
+
+/// Serves the page until one of `signals` arrives.
+priv fn serve(watch: Watch, port: u16, signals: std.sys.SignalWatcher) needs { bullmq.Redis, http.SseHub, std.tasks.Tasks, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { Stopped, std.sys.IoError, http.RouteConflict } {
+    provide { Dashboard.Live(watch), http.WorkerLane.None, http.PipeLane.None, http.Ticker.None } {
+        let (server, handle) = try { http.BoundServer.bind(http.ServerConfig { port, drain_ms: 500 })? } catch { e => fail Stopped { reason: "cannot listen on port $port: $e" } }
+        defer handle.release()
+        std.sys.Stdio.eprintln("http://localhost:${server.port()} shows the queues under `${watch.prefix}`")
+        scope {
+            let watching = std.tasks.scope_token()
+            let following: std.tasks.Task<(), std.tasks.NoError> = fork { watch.run() }
+            defer {
+                watching.cancel()
+                watch.wake()
+                following.join_ok()
+            }
+            server.run_on_signals(signals)?
         }
     }
 }
@@ -50,8 +69,8 @@ impl std.Show for Stopped {
     fn show(x: Self, mut s: str) { s.push(x.reason) }
 }
 
-/// Reads where Redis is from the environment. Gives up soon, because the page
-/// asks again anyway.
+/// Reads where Redis is from the environment. Gives up soon, because [[Watch]]
+/// tries again anyway.
 priv fn connection_options() -> bullmq.ConnectionOptions needs { std.sys.Env } {
     let nodes: Vec<str> = []
     for node in (std.sys.Env.var("REDIS_CLUSTER") ?? "").split(",") {

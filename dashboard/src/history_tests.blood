@@ -1,0 +1,76 @@
+namespace dashboard
+
+priv const NOON: u64 = 1_800_000_000_000
+
+priv fn chart(history: History, at: u64, now_ms: u64) -> Chart {
+    let sums = Sums.new(at, now_ms)
+    sums.add(history)
+    sums.chart()
+}
+
+test "a point counts the jobs of the last few steps, and only once they have ended" {
+    let history = History.new()
+    history.add_finished(NOON - 20_000, 3, 1)
+    history.add_finished(NOON - 20_000, 2, 0)
+    history.add_finished(NOON - 1_000, 4, 0)
+    history.add_finished(NOON, 100, 0)
+    let shown = chart(history, 0, NOON + 500)
+    assert shown.completed.len() == 300 && shown.window_ms == 10_000
+    // The last point is where the step that began a second ago has ended.
+    assert shown.from_ms + 299 * shown.step_ms == NOON
+    assert shown.completed[299] == .Some(4) && shown.failed[299] == .Some(0)
+    assert shown.completed[280] == .Some(5) && shown.failed[280] == .Some(1) && shown.completed[289] == .Some(5)
+    assert shown.completed[279] == .Some(0) && shown.completed[290] == .Some(0)
+    assert shown.completed_now == 104 && shown.failed_now == 0
+    assert shown.completed_total == 109 && shown.failed_total == 1
+    let later = chart(history, 0, NOON + 1_000)
+    assert later.completed[299] == .Some(104)
+}
+
+test "old steps make room for new ones and do not come back" {
+    let history = History.new()
+    history.add_finished(NOON - 400_000, 7, 0)
+    history.add_finished(NOON, 1, 0)
+    // The place of this one has been taken.
+    history.add_finished(NOON - 311_000, 5, 0)
+    assert chart(history, 0, NOON + 1_000).completed_total == 1
+    let hour = chart(history, 1, NOON + 15_000)
+    assert hour.completed_total == 13 && hour.completed.len() == 240
+}
+
+test "levels are known from the first look on, short breaks included" {
+    let history = History.new()
+    history.see(NOON - 60_000, Level { waiting: 1 })
+    history.see(NOON - 58_000, Level { waiting: 5, active: 2 })
+    history.see(NOON - 20_000, Level { waiting: 9 })
+    history.see(NOON - 20_000 + 400, Level { waiting: 8, delayed: 1 })
+    let shown = chart(history, 0, NOON)
+    let known: Vec<(u64, u64)> = []
+    for i in 0..300u64 {
+        if shown.waiting[i] is .Some(waiting) { known.push((i, waiting)) }
+    }
+    let expected: Vec<(u64, u64)> = [(240, 1), (241, 1), (242, 5), (280, 8)]
+    assert known == expected
+    assert shown.active[242] == .Some(2) && shown.delayed[280] == .Some(1) && shown.active[241] == .Some(0)
+}
+
+test "several queues are added up unless one of them is not known" {
+    let one = History.new()
+    let other = History.new()
+    for second in 0..30u64 {
+        one.see(NOON - 30_000 + second * 1_000, Level { waiting: 2 })
+        // This queue is new, and cannot be read for a while.
+        if second >= 10 && (second < 12 || second >= 25) { other.see(NOON - 30_000 + second * 1_000, Level { waiting: 3 }) }
+    }
+    one.add_finished(NOON - 5_000, 1, 0)
+    other.add_finished(NOON - 5_000, 1, 2)
+    other.complete_from_ms = NOON - 100_000
+    let sums = Sums.new(0, NOON)
+    sums.add(one)
+    sums.add(other)
+    let shown = sums.chart()
+    assert shown.waiting[279] == .Some(2) && shown.waiting[280] == .Some(5) && shown.waiting[282] is .None && shown.waiting[295] == .Some(5)
+    assert shown.completed_total == 2 && shown.failed_total == 2 && shown.complete_from_ms == NOON - 100_000
+    assert shown.completed[199] is .None && shown.completed[208] is .None && shown.completed[209] == .Some(0)
+    assert Sums.new(2, NOON).chart().completed.len() == 288
+}

@@ -161,13 +161,15 @@ cd dashboard
 blood run dashboard.main
 ```
 
-Then open <http://localhost:3000>. The page refreshes every second:
+Then open <http://localhost:3000>. The page is live: the server sends every change as it happens, usually within a quarter of a second.
 
-- **Overview:** all queues and how many jobs they have in each state
+- **Overview:** how many jobs are waiting, delayed, running, completed and failed, for all queues or one of them, with line charts of the last 5 minutes, hour or 24 hours
 - **Nodes:** the Redis servers with their replicas, and the workers and event listeners connected to them
 - **Groups:** whose turn it is, which groups are paused or at a limit, and how many of their jobs are waiting and running
 - **Observers:** the running jobs of a queue with their progress and the values they have saved so far, next to the queue's events
 - **Jobs:** the jobs in each state, with their data, results, errors and logs
+
+The chart of finished jobs starts with what the queues' events in Redis still tell, so it also covers the time before you started the dashboard. A queue keeps about 10,000 events; busy ones reach back less than a day. How many jobs were waiting, delayed or running is only known from the time the dashboard was started, and forgotten when it stops.
 
 These environment variables change where it looks and listens:
 
@@ -198,8 +200,8 @@ blood check
 blood test
 ```
 
-`lua/` holds BullMQ's scripts, unchanged, and three of our own: `groups`, `takeBatch` and `saveReturnValue`. After changing them, run `blood run tools/embed_lua.blood` to update `src/lua.blood`. The dashboard's page is in `dashboard/web`; after changing it, run `blood run tools/embed_page.blood`.
+`lua/` holds BullMQ's scripts, unchanged, and four of our own: `groups`, `takeBatch`, `saveReturnValue` and `countFinished`. After changing them, run `blood run tools/embed_lua.blood` to update `src/lua.blood`. The dashboard's page is in `dashboard/web`; after changing it, run `blood run tools/embed_page.blood`.
 
 ## Licence
 
-The scripts in `lua/`, except for the three of our own, and their copies in `src/lua.blood` are part of BullMQ and under its [MIT licence](lua/LICENSE).
+The scripts in `lua/`, except for the four of our own, and their copies in `src/lua.blood` are part of BullMQ and under its [MIT licence](lua/LICENSE).
