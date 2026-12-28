@@ -1,0 +1,487 @@
+namespace bullmq
+
+priv fn test_worker(queue: Queue, options: WorkerOptions = WorkerOptions {}) -> Worker needs { std.sys.Env, std.sys.Random, Redis } fails { Error } {
+    Worker.open(queue.name, WorkerOptions { connection: test_connection(), ..options.clone() })?
+}
+
+/// Runs `processor` until `count` attempts have ended, and returns the events
+/// up to then, without `Ready`, `Active` and `Drained`.
+priv fn run_until(worker: Worker, count: u64, processor: (mut Job, JobContext) -> Result<std.json.Value, Error>) -> Vec<WorkerEvent> needs { Redis, std.tasks.Tasks, std.sys.Clock } {
+    scope {
+        let watch: std.tasks.Task<Vec<WorkerEvent>, std.tasks.NoError> = fork {
+            let events = collect_events(worker, count)
+            worker.stop()
+            events
+        }
+        assert (try worker.run(processor)).is_ok()
+        watch.join_ok()
+    }
+}
+
+priv fn collect_events(worker: Worker, count: u64) -> Vec<WorkerEvent> {
+    let events: Vec<WorkerEvent> = []
+    let ended: u64 = 0
+    while ended < count {
+        let event = match worker.next_event() { .Some(event) => event, .None => break }
+        match event {
+            .Ready | .Active { .. } | .Drained => continue,
+            .Completed { .. } | .Failed { .. } => ended += 1,
+            _ => {}
+        }
+        events.push(event)
+    }
+    events
+}
+
+priv fn open_error(queue: str, options: WorkerOptions = WorkerOptions {}) -> str needs { Redis, std.sys.Random } {
+    match try Worker.open(queue, options) {
+        .Ok(worker) => {
+            worker.close()
+            "none"
+        }
+        .Err(e) => "$e",
+    }
+}
+
+test "a processor's result becomes the return value" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue, name: "w1")?
+        defer worker.close()
+        let _ = queue.add("double", 21u64)?
+        let events = run_until(worker, 1) { mut job, _ => .Ok(json(job.data.as_u64().unwrap_or(0) * 2)) }
+        assert events.len() == 1 && events[0] is .Completed { .. }
+        let job = read_job(queue, "1")?
+        assert job.is_completed()? && job.return_value.as_u64() == .Some(42)
+        assert job.attempts_made == 1 && job.attempts_started == 1 && job.processed_by == "w1"
+        assert job.processed_on_ms is .Some(_) && job.finished_on_ms is .Some(_)
+    }
+}
+
+test "failed jobs are retried while attempts remain" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue)?
+        defer worker.close()
+        let _ = queue.add("flaky", 0u64, attempts: 3, backoff: .Fixed(20))?
+        let events = run_until(worker, 3) { mut job, _ =>
+            if job.attempts_made < 2 { .Err(.Failed("attempt ${job.attempts_made + 1}")) } else { .Ok(.Null) }
+        }
+        assert events[0] is .Failed { will_retry: true, .. } && events[1] is .Failed { will_retry: true, .. }
+        assert events[2] is .Completed { .. }
+        let job = read_job(queue, "1")?
+        assert job.attempts_made == 3 && job.stacktrace == ["attempt 1", "attempt 2"].to_vec()
+    }
+}
+
+test "the last failure is final" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue)?
+        defer worker.close()
+        let _ = queue.add("a", 0u64, attempts: 2)?
+        let events = run_until(worker, 2) { mut _job, _ => .Err(.Failed("broken")) }
+        assert events[1] is .Failed { will_retry: false, .. }
+        let job = read_job(queue, "1")?
+        assert job.is_failed()? && job.failed_reason == "broken" && job.attempts_made == 2
+        job.retry(.Failed, reset_attempts_made: true)?
+        assert job.is_waiting()? && read_job(queue, "1")?.attempts_made == 0
+    }
+}
+
+test "unrecoverable and discarded jobs are not retried" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue(JobOptions { attempts: 5 })?
+        defer destroy(queue)
+        let worker = test_worker(queue)?
+        defer worker.close()
+        let _ = queue.add("fatal", 0u64)?
+        let _ = queue.add("discard", 0u64)?
+        let events = run_until(worker, 2) { mut job, _ =>
+            if job.name == "fatal" { return .Err(.Unrecoverable("no use")) }
+            job.discard()
+            .Err(.Failed("enough"))
+        }
+        assert events.all { event => event is .Failed { will_retry: false, .. } }
+        assert queue.counts()? == JobCounts { failed: 2 }
+        assert read_job(queue, "1")?.failed_reason == "no use" && read_job(queue, "2")?.attempts_made == 1
+    }
+}
+
+test "custom backoff can delay or give up" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue(JobOptions { attempts: 5, backoff: .Custom { name: "mine", delay_ms: 7 } })?
+        defer destroy(queue)
+        let worker = test_worker(queue)?
+        defer worker.close()
+        let _ = queue.add("a", 0u64)?
+        scope {
+            let run: std.tasks.Task<(), Error> = fork {
+                worker.run_with({ mut job, _ => .Err(.Failed("x${job.attempts_made}")) }, { request =>
+                    let known = request.strategy == "mine" && request.delay_ms == 7
+                    if known && request.reason == "x1" && request.attempt == 2 { .None } else { .Some(10) }
+                })?
+            }
+            let failed: u64 = 0
+            while failed < 2 {
+                if worker.next_event() is .Some(.Failed { .. }) { failed += 1 }
+            }
+            worker.stop()
+            assert run.join().is_ok()
+        }
+        assert read_job(queue, "1")?.is_failed()? && read_job(queue, "1")?.attempts_made == 2
+    }
+}
+
+test "exponential backoff doubles and stays bounded" {
+    assert exponential_delay(100, 1) == 100
+    assert exponential_delay(100, 4) == 800
+    assert exponential_delay(100, 500) == MAX_BACKOFF_MS
+}
+
+test "jobs run in parallel up to the concurrency" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue, concurrency: 5)?
+        defer worker.close()
+        let _ = queue.add_bulk([BulkJob { name: "n", data: json(i) } for i in 0..20u64])?
+        let running = std.sync.Atomic.new(0u64)
+        let most = std.sync.Atomic.new(0u64)
+        let events = run_until(worker, 20) { mut _job, _ =>
+            let now = running.fetch_add(1, .SeqCst) + 1
+            if now > most.load(.SeqCst) { most.store(now, .SeqCst) }
+            let _ = try std.tasks.sleep(std.time.millis(30))
+            let _ = running.fetch_sub(1, .SeqCst)
+            .Ok(.Null)
+        }
+        assert events.len() == 20 && queue.counts()? == JobCounts { completed: 20 }
+        assert most.load(.SeqCst) == 5
+    }
+}
+
+test "progress reaches the worker's listeners and Redis" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue)?
+        defer worker.close()
+        let _ = queue.add("a", 0u64)?
+        let events = run_until(worker, 1) { mut job, ctx =>
+            try { ctx.update_progress(mut job, 50u64)? } catch { e => return .Err(e) }
+            try { let _ = job.log("halfway")? } catch { e => return .Err(e) }
+            .Ok(.Null)
+        }
+        assert events[0] is .Progress { .. } && events[1] is .Completed { .. }
+        let job = read_job(queue, "1")?
+        assert job.progress.as_u64() == .Some(50) && job.logs()?.lines == ["halfway"].to_vec()
+    }
+}
+
+test "a job can put itself off or go back to waiting" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue)?
+        defer worker.close()
+        let _ = queue.add("a", 0u64)?
+        let events = run_until(worker, 1) { mut job, _ =>
+            if job.attempts_started == 1 {
+                try { job.move_to_delayed(20)? } catch { e => return .Err(e) }
+                return .Err(.Delayed)
+            }
+            if job.attempts_started == 2 {
+                try { job.move_to_wait()? } catch { e => return .Err(e) }
+                return .Err(.Waiting)
+            }
+            .Ok(json(job.attempts_started))
+        }
+        assert events.len() == 1 && events[0] is .Completed { .. }
+        let job = read_job(queue, "1")?
+        assert job.return_value.as_u64() == .Some(3) && job.attempts_made == 1
+    }
+}
+
+test "a rate limited job waits without losing an attempt" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue)?
+        defer worker.close()
+        let _ = queue.add("a", 0u64)?
+        let started = now_ms()
+        let events = run_until(worker, 1) { mut job, _ =>
+            if job.attempts_started == 1 { return .Err(.RateLimited { delay_ms: 150 }) }
+            .Ok(.Null)
+        }
+        assert events.len() == 1 && events[0] is .Completed { .. }
+        assert now_ms() - started >= 150
+        assert read_job(queue, "1")?.attempts_made == 1
+    }
+}
+
+test "the limiter spreads jobs over time" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue, limiter: RateLimit { max: 2, duration_ms: 150 })?
+        defer worker.close()
+        let _ = queue.add_bulk([BulkJob { name: "n" } for _ in 0..6])?
+        let started = now_ms()
+        assert run_until(worker, 6) { mut _job, _ => .Ok(.Null) }.len() == 6
+        assert now_ms() - started >= 300
+    }
+}
+
+test "removal settings apply to finished jobs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue, remove_on_complete: .KeepLast(1), remove_on_fail: .Immediate, metrics_points: METRICS_TWO_WEEKS)?
+        defer worker.close()
+        for i in 0..4u64 { let _ = queue.add("n", i)? }
+        let _ = queue.add("kept", 0u64, remove_on_complete: .Never)?
+        let _ = queue.add("bad", 0u64)?
+        let _ = run_until(worker, 6) { mut job, _ => if job.name == "bad" { .Err(.Failed("x")) } else { .Ok(.Null) } }
+        assert queue.job_ids([.Completed, .Failed])? == ["4", "5"].to_vec()
+        assert queue.metrics(.Completed)?.total == 5 && queue.metrics(.Failed)?.total == 1
+    }
+}
+
+test "pausing holds jobs back until resumed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue)?
+        defer worker.close()
+        scope {
+            let run: std.tasks.Task<(), Error> = fork { worker.run() { mut _job, _ => .Ok(.Null) }? }
+            while !(worker.next_event() is .Some(.Drained)) {}
+            worker.pause()
+            assert worker.is_paused() && worker.next_event() is .Some(.Paused)
+            assert (try queue.add("a", 0u64)).is_ok()
+            let _ = try std.tasks.sleep(std.time.millis(100))
+            assert (try queue.counts()) == .Ok(JobCounts { waiting: 1 })
+            worker.resume()
+            while !(worker.next_event() is .Some(.Completed { .. })) {}
+            worker.stop()
+            assert run.join().is_ok()
+        }
+        assert !worker.is_running()
+    }
+}
+
+test "stopping an idle worker takes no time" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue, drain_delay_ms: 60_000)?
+        defer worker.close()
+        let started = now_ms()
+        scope {
+            let run: std.tasks.Task<(), Error> = fork { worker.run() { mut _job, _ => .Ok(.Null) }? }
+            while !(worker.next_event() is .Some(.Drained)) {}
+            let _ = try std.tasks.sleep(std.time.millis(50))
+            worker.stop()
+            assert run.join().is_ok()
+        }
+        assert now_ms() - started < 2000
+        assert worker.next_event() is .Some(.Closed) && worker.next_event() is .None
+        assert (try worker.run() { mut _job, _ => .Ok(.Null) }) is .Err(.InvalidConfig(_))
+    }
+}
+
+test "stopping waits for running jobs, but not beyond the timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let patient = test_worker(queue)?
+        defer patient.close()
+        let _ = queue.add("slow", 0u64)?
+        scope {
+            let run: std.tasks.Task<(), Error> = fork {
+                patient.run() { mut _job, _ =>
+                    let _ = try std.tasks.sleep(std.time.millis(200))
+                    .Ok(.Null)
+                }?
+            }
+            while !(patient.next_event() is .Some(.Active { .. })) {}
+            patient.stop()
+            assert run.join().is_ok()
+        }
+        assert queue.counts()? == JobCounts { completed: 1 }
+
+        let hasty = test_worker(queue)?
+        defer hasty.close()
+        let _ = queue.add("endless", 0u64)?
+        let started = now_ms()
+        scope {
+            let run: std.tasks.Task<(), Error> = fork {
+                hasty.run() { mut _job, _ =>
+                    let _ = try std.tasks.sleep(std.time.seconds(60))
+                    .Ok(.Null)
+                }?
+            }
+            while !(hasty.next_event() is .Some(.Active { .. })) {}
+            hasty.stop(100)
+            assert run.join().is_ok()
+        }
+        assert now_ms() - started < 5000
+        // Left for another worker to pick up as stalled.
+        assert queue.counts()? == JobCounts { completed: 1, active: 1 }
+    }
+}
+
+test "a cancelled job sees it and decides how to end" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue)?
+        defer worker.close()
+        let _ = queue.add("a", 0u64)?
+        scope {
+            let run: std.tasks.Task<(), Error> = fork {
+                worker.run() { mut _job, ctx =>
+                    let _ = ctx.token.wait_timeout(10_000_000_000)
+                    if ctx.is_cancelled() { .Err(.Unrecoverable("cancelled")) } else { .Ok(.Null) }
+                }?
+            }
+            while !(worker.next_event() is .Some(.Active { .. })) {}
+            assert !worker.cancel("other") && worker.active_count() == 1
+            assert worker.cancel("1")
+            while !(worker.next_event() is .Some(.Failed { .. })) {}
+            worker.stop()
+            assert run.join().is_ok()
+        }
+        assert read_job(queue, "1")?.failed_reason == "cancelled" && worker.active_count() == 0
+    }
+}
+
+test "locks are renewed while a job runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue, lock_ms: 200, stalled_interval_ms: 60)?
+        defer worker.close()
+        let _ = queue.add("long", 0u64)?
+        let events = run_until(worker, 1) { mut _job, _ =>
+            let _ = try std.tasks.sleep(std.time.millis(700))
+            .Ok(.Null)
+        }
+        assert events.len() == 1 && events[0] is .Completed { .. }
+        assert read_job(queue, "1")?.stalled_count == 0
+    }
+}
+
+/// Takes a job and disappears with it.
+priv fn abandon_job(queue: Queue) needs { std.sys.Env, std.sys.Random, std.sys.Clock, Redis } fails { Error } {
+    let worker = test_worker(queue, lock_ms: 50)?
+    defer worker.close()
+    if worker.try_next_job()? is .None { fail Error.JobNotFound("any") }
+}
+
+test "a job whose worker died starts over" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let _ = queue.add("a", 0u64)?
+        abandon_job(queue)?
+        let worker = test_worker(queue, stalled_interval_ms: 60)?
+        defer worker.close()
+        let events = run_until(worker, 1) { mut job, _ => .Ok(json(job.stalled_count)) }
+        assert events[0] is .Stalled { .. } && events[1] is .Completed { .. }
+        assert read_job(queue, "1")?.return_value.as_u64() == .Some(1)
+    }
+}
+
+test "jobs can be taken and finished by hand" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue, drain_delay_ms: 50)?
+        defer worker.close()
+        assert worker.try_next_job()? is .None && worker.next_job()? is .None
+        let _ = queue.add("a", 0u64)?
+        let _ = queue.add("b", 0u64)?
+        let .Some(first) = worker.next_job()? else { fail Error.JobNotFound("1") }
+        first.extend_lock(60_000)?
+        first.move_to_completed("done")?
+        assert read_job(queue, first.id)?.return_value == .Str("done")
+        let .Some(second) = worker.next_job()? else { fail Error.JobNotFound("2") }
+        second.move_to_failed("nope")?
+        assert (try second.move_to_completed(1u64)) is .Err(.JobLockMissing(_))
+        assert read_job(queue, second.id)?.failed_reason == "nope"
+        assert queue.counts()? == JobCounts { completed: 1, failed: 1 }
+    }
+}
+
+test "concurrency can grow while running" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue)?
+        defer worker.close()
+        let _ = queue.add_bulk([BulkJob { name: "n" } for _ in 0..3])?
+        scope {
+            let run: std.tasks.Task<(), Error> = fork {
+                worker.run() { mut _job, ctx =>
+                    let _ = ctx.token.wait_timeout(10_000_000_000)
+                    .Ok(.Null)
+                }?
+            }
+            while !(worker.next_event() is .Some(.Active { .. })) {}
+            worker.set_concurrency(3)
+            while worker.active_count() < 3 { let _ = try std.tasks.sleep(std.time.millis(5)) }
+            assert worker.concurrency() == 3
+            worker.stop()
+            worker.cancel_all()
+            assert run.join().is_ok()
+        }
+        assert queue.counts()? == JobCounts { completed: 3 }
+    }
+}
+
+test "workers show up on the queue and survive a lost connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue, name: "alpha")?
+        defer worker.close()
+        scope {
+            let run: std.tasks.Task<(), Error> = fork { worker.run() { mut _job, _ => .Ok(.Null) }? }
+            while !(worker.next_event() is .Some(.Drained)) {}
+            let workers = (try queue.workers()).unwrap_or([])
+            assert workers.len() == 1 && workers[0].name == "alpha"
+            let id = workers[0].fields.lookup_str("id").unwrap_or("").clone()
+            assert (try Redis.run(queue.connection, "", command("CLIENT KILL ID $id"))).is_ok()
+            while !(worker.next_event() is .Some(.Error(_))) {}
+            assert (try queue.add("a", 0u64)).is_ok()
+            while !(worker.next_event() is .Some(.Completed { .. })) {}
+            worker.stop()
+            assert run.join().is_ok()
+        }
+    }
+}
+
+test "unread events are dropped oldest first" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue, event_buffer: 2)?
+        defer worker.close()
+        for i in 0..5u64 { emit(worker, .Stalled { id: "$i" }) }
+        assert worker.next_event() is .Some(.Stalled { id: "3" })
+        assert worker.next_event() is .Some(.Stalled { id: "4" })
+    }
+}
+
+test "bad worker options are refused" {
+    provide { std.sys.Host, Redis.Live } {
+        assert open_error("q", concurrency: 0).contains("concurrency")
+        assert open_error("q", stalled_interval_ms: 0).contains("stalled_interval_ms")
+        assert open_error("a:b") != "none"
+    }
+}

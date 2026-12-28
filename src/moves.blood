@@ -1,0 +1,205 @@
+/// Moving jobs in and out of the active state, for [[Worker]] and for [[Job]]s
+/// taken by hand.
+namespace bullmq
+
+/// How a worker holds the job it is processing.
+priv struct Claim {
+    /// The value of the job's lock; empty when nobody here holds it.
+    priv token: str = ""
+    priv lock_ms: u64 = 30_000
+    priv worker_name: str = ""
+    priv limiter: RateLimit = RateLimit {}
+    priv metrics_points: u64 = 0
+    priv remove_on_complete: Removal = .Inherit
+    priv remove_on_fail: Removal = .Inherit
+}
+
+/// What asking for a job came up with.
+priv enum Fetched {
+    Job(Job)
+    /// Nothing until a delayed job is due, at this Unix time in milliseconds.
+    DelayedUntil(u64)
+    /// Nothing for this many milliseconds.
+    RateLimited(u64)
+    Empty
+}
+
+priv fn claim_json(claim: Claim) -> std.json.ObjectBuilder {
+    let out = std.json.object()
+    out.push("token", json_str(claim.token))
+    out.push("lockDuration", .from_u64(claim.lock_ms))
+    push_text(mut out, "name", claim.worker_name)
+    if claim.limiter.max > 0 {
+        let limiter = std.json.object()
+        limiter.push("max", .from_u64(claim.limiter.max))
+        limiter.push("duration", .from_u64(claim.limiter.duration_ms))
+        out.push("limiter", limiter.finish())
+    }
+    out
+}
+
+/// How many finished jobs to keep, where a count of -1 is all of them.
+priv fn kept_jobs_json(removal: Removal) -> std.json.Value {
+    let out = std.json.object()
+    match removal {
+        .Inherit | .Never => out.push("count", .from_i64(-1)),
+        .Immediate => out.push("count", .from_i64(0)),
+        .KeepLast(count) => out.push("count", .from_u64(count)),
+        .Keep(keep) if keep.age_seconds == 0 && keep.count == 0 => out.push("count", .from_i64(-1)),
+        .Keep(keep) => return keep_json(keep),
+    }
+    out.finish()
+}
+
+/// Reads `[job hash, id, rate limit, next delayed job]`.
+priv fn fetched_from(connection: Connection, keys: Keys, claim: Claim, reply: redis.Value) -> Fetched {
+    let .Array(parts) = reply else { return .Empty }
+    if parts.len() < 4 { return .Empty }
+    let fields = reply_hash(parts[0])
+    if !fields.is_empty() {
+        let job = job_from_hash(connection, keys, reply_text(parts[1]) ?? "", fields)
+        job.claim = claim.clone()
+        return .Job(job)
+    }
+    let limited_ms = reply_u64(parts[2])
+    if limited_ms > 0 { return .RateLimited(limited_ms) }
+    let next_ms = reply_u64(parts[3])
+    if next_ms > 0 { .DelayedUntil(next_ms) } else { .Empty }
+}
+
+/// Takes the next job, locking it with the claim's token.
+priv fn take_job(connection: Connection, keys: Keys, claim: Claim) -> Fetched needs { Redis, std.sys.Clock } fails { Error } {
+    let places = keys_of(keys, ["wait", "active", "prioritized", "events", "stalled", "limiter", "delayed", "paused", "meta", "pc", "marker"])
+    let reply = run_script_checked(connection, SCRIPT_MOVE_TO_ACTIVE, places, [
+        .Str(key_prefix(keys)),
+        .Uint(now_ms()),
+        packed_json(claim_json(claim).finish()),
+    ])?
+    fetched_from(connection, keys, claim, reply)
+}
+
+/// Adds `reason` to the job's stack traces and packs the fields that record a
+/// failed attempt.
+priv fn record_failure(mut job: Job, reason: str) -> redis.Arg {
+    job.failed_reason = reason.clone()
+    job.stacktrace.push(reason.clone())
+    let limit = job.options.stacktrace_limit
+    if limit > 0 && job.stacktrace.len() > limit {
+        let kept = job.stacktrace.len() - limit
+        job.stacktrace = [job.stacktrace[i].clone() for i in kept..job.stacktrace.len()]
+    }
+    let w = msgpack.Writer.new()
+    w.write_array_len(4)
+    pack_str(mut w, "failedReason")
+    pack_str(mut w, reason)
+    pack_str(mut w, "stacktrace")
+    pack_str(mut w, std.json.encode(job.stacktrace))
+    .Bytes(w.finish())
+}
+
+/// Turns a refusal to finish a job into what other BullMQ clients report, which
+/// ends up as the job's failure reason.
+priv fn finish_error(code: i64, id: str) -> Error {
+    match ScriptCode.from_code(code) {
+        .PendingDependencies => .Failed("Job $id has pending dependencies. moveToFinished"),
+        .FailedChildren => .Unrecoverable("Cannot complete job $id because it has at least one failed child. moveToFinished"),
+        _ => job_error(code, id, "active"),
+    }
+}
+
+/// Ends the job as `.Completed` with a JSON `outcome` or as `.Failed` with a
+/// reason, and takes the next job in the same round trip if `fetch_next`.
+priv fn finish_job(job: Job, state: JobState, outcome: str, fields: redis.Arg, fetch_next: bool) -> Fetched needs { Redis, std.sys.Clock } fails { Error } {
+    let completed = state is .Completed
+    let k = job.keys
+    let keys = keys_of(k, ["wait", "active", "prioritized", "events", "stalled", "limiter", "delayed", "paused", "meta", "pc", state.key()])
+    keys.append_move([job.key(), k.key("metrics:${state.key()}"), k.key("marker")])
+    let options = claim_json(job.claim)
+    options.push("keepJobs", kept_jobs_json(if completed {
+        removal_or(job.options.remove_on_complete, job.claim.remove_on_complete)
+    } else {
+        removal_or(job.options.remove_on_fail, job.claim.remove_on_fail)
+    }))
+    options.push("attempts", .from_u64(job.options.attempts))
+    let points = job.claim.metrics_points
+    options.push("maxMetricsSize", if points > 0 { .from_u64(points) } else { .Str("") })
+    let reply = run_script(job.connection, SCRIPT_MOVE_TO_FINISHED, keys, [
+        text_arg(job.id),
+        .Uint(now_ms()),
+        .Str(if completed { "returnvalue" } else { "failedReason" }),
+        text_arg(outcome),
+        .Str(state.key()),
+        flag_arg(fetch_next),
+        .Str(key_prefix(k)),
+        packed_json(options.finish()),
+        fields.clone(),
+    ])?
+    if reply is .Int(code) {
+        if code < 0 { fail finish_error(code, job.id) }
+    }
+    fetched_from(job.connection, k, job.claim, reply)
+}
+
+/// Queues a failed job for its next attempt without a delay.
+priv fn retry_now(job: Job, fields: redis.Arg) needs { Redis, std.sys.Clock } fails { Error } {
+    let keys = keys_of(job.keys, ["active", "wait", "paused"])
+    keys.push(job.key())
+    keys.append_move(keys_of(job.keys, ["meta", "events", "delayed", "prioritized", "pc", "marker", "stalled"]))
+    let reply = run_script(job.connection, SCRIPT_RETRY_JOB, keys, [
+        .Str(key_prefix(job.keys)),
+        .Uint(now_ms()),
+        .Str(if job.options.lifo { "RPUSH" } else { "LPUSH" }),
+        text_arg(job.id),
+        text_arg(job.claim.token),
+        fields.clone(),
+    ])?
+    check_reply(reply, job.id, "active")?
+}
+
+/// Moves an active job to the delayed ones. `count_attempt` uses up an attempt.
+priv fn delay_job(job: Job, delay_ms: u64, count_attempt: bool, fields: redis.Arg) needs { Redis, std.sys.Clock } fails { Error } {
+    let keys = keys_of(job.keys, ["marker", "active", "prioritized", "delayed"])
+    keys.push(job.key())
+    keys.append_move(keys_of(job.keys, ["events", "meta", "stalled", "wait", "limiter", "pc"]))
+    let reply = run_script(job.connection, SCRIPT_MOVE_TO_DELAYED, keys, [
+        .Str(key_prefix(job.keys)),
+        .Uint(now_ms()),
+        text_arg(job.id),
+        text_arg(job.claim.token),
+        .Uint(delay_ms),
+        flag_arg(!count_attempt),
+        fields.clone(),
+        .Str("0"),
+        packed_json(claim_json(job.claim).finish()),
+    ])?
+    check_reply(reply, job.id, "active")?
+}
+
+/// Ends a job taken with [[Worker.next_job]] as completed.
+pub fn Job.move_to_completed<T: std.Json>(mut job: Job, value: T) needs { Redis, std.sys.Clock } fails { Error } {
+    let text = std.json.encode(value)
+    let _ = finish_job(job, .Completed, text, .Str(""), false)?
+    job.return_value = json_or_null(text)
+}
+
+/// Ends a job taken with [[Worker.next_job]] as failed, whatever attempts it
+/// has left.
+pub fn Job.move_to_failed(mut job: Job, reason: str) needs { Redis, std.sys.Clock } fails { Error } {
+    let fields = record_failure(mut job, reason)
+    let _ = finish_job(job, .Failed, reason, fields, false)?
+}
+
+/// Puts the job being processed off for `delay_ms` without using up an attempt.
+/// The processor must then fail with [[Error.Delayed]].
+pub fn Job.move_to_delayed(mut job: Job, delay_ms: u64) needs { Redis, std.sys.Clock } fails { Error } {
+    delay_job(job, delay_ms, false, .Str(""))?
+    job.delay_ms = delay_ms
+}
+
+/// Gives the job being processed back to the queue without using up an attempt.
+/// The processor must then fail with [[Error.Waiting]].
+pub fn Job.move_to_wait(job: Job) needs { Redis } fails { Error } {
+    let keys = keys_of(job.keys, ["active", "wait", "stalled", "paused", "meta", "limiter", "prioritized", "marker", "events"])
+    let reply = run_script(job.connection, SCRIPT_MOVE_JOB_FROM_ACTIVE_TO_WAIT, keys, [text_arg(job.id), text_arg(job.claim.token), .Str(job.key())])?
+    check_reply(reply, job.id, "active")?
+}

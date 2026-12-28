@@ -17,6 +17,8 @@ pub enum Error {
     JobLocked(str)
     JobLockMissing(str)
     JobNotInState { id: str, state: str }
+    /// Returned by a processor, puts its job back and stops this worker, and
+    /// all that have a [[WorkerOptions.limiter]], from taking jobs meanwhile.
     RateLimited { delay_ms: u64 }
     InvalidConfig(str)
     WorkerClosed

@@ -35,9 +35,7 @@ pub struct Job {
     pub deferred_failure: str = ""
     priv connection: Connection
     priv keys: Keys
-    /// The lock held while a worker processes the job; empty otherwise.
-    priv token: str = ""
-    priv lock_ms: u64 = 0
+    priv claim: Claim = Claim {}
     priv discarded: bool = false
 }
 
@@ -216,7 +214,7 @@ pub fn Job.move_to_waiting_children(job: Job, child: str = "") -> bool needs { R
     let key = job.key()
     let keys = keys_of(k, ["active", "waiting-children"])
     keys.append_move([key.clone(), "$key:dependencies", "$key:unsuccessful", k.key("stalled"), k.key("events")])
-    let args: Vec<redis.Arg> = [text_arg(job.token), text_arg(child), .Uint(now_ms()), text_arg(job.id), .Str(key_prefix(k))]
+    let args: Vec<redis.Arg> = [text_arg(job.claim.token), text_arg(child), .Uint(now_ms()), text_arg(job.id), .Str(key_prefix(k))]
     let code = reply_i64(run_script(job.connection, SCRIPT_MOVE_TO_WAITING_CHILDREN, keys, args)?) ?? 0
     if code == -9 {
         fail .Unrecoverable("Cannot complete job ${job.id} because it has at least one failed child. moveToWaitingChildren")
@@ -340,6 +338,6 @@ pub fn Job.remove_without_children(job: Job) -> bool needs { Redis } fails { Err
 /// another `duration_ms`.
 pub fn Job.extend_lock(job: Job, duration_ms: u64) needs { Redis } fails { Error } {
     let keys = ["${job.key()}:lock", job.keys.key("stalled")]
-    let reply = run_script(job.connection, SCRIPT_EXTEND_LOCK, keys, [text_arg(job.token), .Uint(duration_ms), text_arg(job.id)])?
+    let reply = run_script(job.connection, SCRIPT_EXTEND_LOCK, keys, [text_arg(job.claim.token), .Uint(duration_ms), text_arg(job.id)])?
     if reply != .Int(1) { fail .JobLockMissing(job.id.clone()) }
 }

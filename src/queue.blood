@@ -486,10 +486,15 @@ priv fn move_all_to_wait(queue: Queue, state: JobState, before_ms: u64, batch: u
     while run_script(queue.connection, SCRIPT_MOVE_JOBS_TO_WAIT, keys, [.Uint(batch), .Uint(before_ms), .Str(state.key())])? == .Int(1) {}
 }
 
-/// Keeps workers from taking jobs for this long.
+/// Keeps workers that have a [[WorkerOptions.limiter]] from taking jobs for
+/// this long. The others take no notice.
 pub fn Queue.rate_limit(queue: Queue, duration_ms: u64) needs { Redis } fails { Error } {
-    let key = queue.keys.key("limiter")
-    let _ = Redis.run(queue.connection, key, [.Str("SET"), text_arg(key), .Uint(MAX_SAFE_INTEGER), .Str("PX"), .Uint(duration_ms)])?
+    set_rate_limit(queue.connection, queue.keys, duration_ms)?
+}
+
+priv fn set_rate_limit(connection: Connection, keys: Keys, duration_ms: u64) needs { Redis } fails { Error } {
+    let key = keys.key("limiter")
+    let _ = Redis.run(connection, key, [.Str("SET"), text_arg(key), .Uint(MAX_SAFE_INTEGER), .Str("PX"), .Uint(duration_ms)])?
 }
 
 /// Ends a rate limit early. Returns whether there was one.
