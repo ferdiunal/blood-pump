@@ -163,7 +163,14 @@ test "jobs can wait for children they add themselves" {
         defer worker.close()
         let _ = queue.add("parent", 0u64, job_id: "parent")?
         let events = run_until(worker, 2) { mut job, _ =>
-            if job.name == "child" { return .Ok(json(5u64)) }
+            if job.name == "child" {
+                // Done any sooner, there would be nothing for the parent to wait for.
+                for _ in 0..5_000 {
+                    if (try queue.job_state("parent")) is .Ok(.WaitingChildren) { break }
+                    let _ = pause(1)
+                }
+                return .Ok(json(5u64))
+            }
             if job.attempts_started > 1 { return .Ok(json("all done")) }
             let added = try queue.add("child", 0u64, parent: Parent { queue: queue.name.clone(), id: job.id.clone() })
             if added is .Err(e) { return .Err(e.clone()) }
