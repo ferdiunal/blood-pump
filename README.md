@@ -9,6 +9,8 @@ A job queue on Redis for [Blood](https://github.com/anomalyco/blood) 0.0.25, wri
 - **Queue events:** follow a queue from anywhere, and resume where you stopped
 - **Connections:** single servers, Redis Cluster, TLS
 
+It also has groups, batches, a time limit for jobs, and return values that survive a failed attempt. Those are not part of BullMQ; see [below](#beyond-bullmq).
+
 ## Use
 
 Add it to your `package.blood` as a Git dependency, with the full commit SHA you want, and run `blood pkg lock`:
@@ -91,12 +93,60 @@ while events.next()? is .Some(event) {
 }
 ```
 
+## Beyond BullMQ
+
+BullMQ Pro, a commercial product, has features of this kind. What follows was written for this library from Pro's public documentation. It shares neither code nor data with Pro, so do not use both on one queue. Jobs without a group stay fully compatible with BullMQ. Node.js programs can add jobs to a group too, by setting `group: { id }` in their options, but **a queue with groups needs this library's workers only**: BullMQ's do not know about groups.
+
+**Groups** take turns, so that a customer with a thousand jobs does not hold up the others. Jobs without a group go first:
+
+```blood
+let _ = queue.add("invoice", order, group: bullmq.Group { id: customer })?
+
+let worker = bullmq.Worker.open("emails", concurrency: 50, group: bullmq.GroupLimits {
+    // For each customer, across all workers.
+    concurrency: 2
+    rate_limit: bullmq.RateLimit { max: 100, duration_ms: 1_000 }
+})?
+```
+
+`Group` also has a priority and a maximum size. `queue.set_group_concurrency` and `queue.set_group_rate_limit` make exceptions for single groups, `queue.pause_group` stops one, and `queue.groups()` lists them. A processor can return `.Err(.GroupRateLimited { delay_ms: 5_000 })` when, for example, an API asks it to slow down for one customer.
+
+**Batches** hand several jobs to the processor at once. This one waits up to a second for at least 10 jobs, and fails only those that could not be delivered:
+
+```blood
+worker.run_batches(bullmq.BatchOptions { size: 50, min_size: 10, timeout_ms: 1_000 }) { mut batch, _ =>
+    for i in 0..batch.jobs.len() {
+        if (try deliver(batch.jobs[i])) is .Err(e) { batch.fail(i, e) }
+    }
+    .Ok(())
+}?
+```
+
+With `group_affinity: true` a batch never mixes groups.
+
+**Saved return values** let a retry continue where the last attempt stopped, even if its worker died:
+
+```blood
+worker.run() { mut job, _ =>
+    for page in (job.return_value.as_u64() ?? 0)..PAGES {
+        if (try import(page)) is .Err(e) { return .Err(.Failed("$e")) }
+        if (try job.save_return_value(page + 1)) is .Err(e) { return .Err(e) }
+    }
+    .Ok(job.return_value.clone())
+}?
+```
+
+**Time limits:** with `ttl_ms` in `WorkerOptions`, or `ttl_ms_by_name` for some jobs, an attempt that takes longer is interrupted and fails. Processors that compute without waiting should check `ctx.is_cancelled()`.
+
+## Examples
+
 [`examples/`](examples/src) has complete programs. They use `REDIS_URL`, or a server on localhost:
 
 ```sh
 cd examples
 blood run examples.worker.main
 blood run examples.producer.main
+blood run examples.groups.main
 ```
 
 `blood map --sig bullmq` lists the API, and `blood show --docs bullmq.WorkerOptions` explains one item.
@@ -118,8 +168,8 @@ blood check
 blood test
 ```
 
-`lua/` holds BullMQ's scripts. After changing them, run `blood run tools/embed_lua.blood` to update `src/lua.blood`.
+`lua/` holds BullMQ's scripts, unchanged, and three of our own: `groups`, `takeBatch` and `saveReturnValue`. After changing them, run `blood run tools/embed_lua.blood` to update `src/lua.blood`.
 
 ## Licence
 
-The scripts in `lua/` and their copies in `src/lua.blood` are part of BullMQ and under its [MIT licence](lua/LICENSE).
+The scripts in `lua/`, except for the three of our own, and their copies in `src/lua.blood` are part of BullMQ and under its [MIT licence](lua/LICENSE).

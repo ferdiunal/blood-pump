@@ -271,6 +271,26 @@ test "a batch can be cancelled and has a time limit" {
     }
 }
 
+test "limits of the queue cut batches short" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        add_named(queue, ["a", "b", "c", "d", "e"])?
+        let limited = test_worker(queue, limiter: RateLimit { max: 3, duration_ms: 150 })?
+        defer limited.close()
+        let started = now_ms()
+        assert batch_names(limited, 5, BatchOptions { size: 5, min_size: 2 }) == ["a b c", "d e"].to_vec()
+        assert now_ms() - started >= 140
+        add_named(queue, ["f", "g"], "a")?
+        add_named(queue, ["h"], "b")?
+        queue.set_global_concurrency(2)?
+        let worker = test_worker(queue, concurrency: 3)?
+        defer worker.close()
+        assert batch_names(worker, 3, BatchOptions { size: 5 }) == ["f h", "g"].to_vec()
+        assert queue.counts()? == JobCounts { completed: 8 }
+    }
+}
+
 test "batch options are checked" {
     provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
         let queue = test_queue()?

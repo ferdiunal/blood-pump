@@ -39,7 +39,7 @@ pub struct WorkerOptions {
     /// is interrupted, [[JobContext.is_cancelled]] tells the ones that do not
     /// wait, and the attempt fails. Zero is no limit.
     pub ttl_ms: u64 = 0
-    /// Exceptions from `ttl_ms` by the name of the job.
+    /// Exceptions from `ttl_ms` by the name of the job, except in batches.
     pub ttl_ms_by_name: Map<str, u64> = Map.new()
     /// Used for jobs that say nothing themselves.
     pub remove_on_complete: Removal = .Inherit
