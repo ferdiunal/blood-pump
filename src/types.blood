@@ -1,0 +1,161 @@
+namespace bullmq
+
+/// Where a job currently is.
+@derive(Copy, Eq, Show)
+pub enum JobState {
+    Waiting
+    Active
+    Delayed
+    Prioritized
+    Completed
+    Failed
+    WaitingChildren
+    Unknown
+}
+
+/// The suffix of the Redis key holding jobs in this state.
+pub fn JobState.key(state: JobState) -> str {
+    match state {
+        .Waiting => "wait",
+        .Active => "active",
+        .Delayed => "delayed",
+        .Prioritized => "prioritized",
+        .Completed => "completed",
+        .Failed => "failed",
+        .WaitingChildren => "waiting-children",
+        .Unknown => "unknown",
+    }
+}
+
+pub fn JobState.parse(text: str) -> JobState {
+    if text == "wait" || text == "waiting" || text == "paused" { return .Waiting }
+    if text == "active" { return .Active }
+    if text == "delayed" { return .Delayed }
+    if text == "prioritized" { return .Prioritized }
+    if text == "completed" { return .Completed }
+    if text == "failed" { return .Failed }
+    if text == "waiting-children" { return .WaitingChildren }
+    .Unknown
+}
+
+/// Limits on how many finished jobs to keep. Zero means no limit.
+@derive(Copy, Eq, Show)
+pub struct KeepJobs {
+    pub age_seconds: u64 = 0
+    pub count: u64 = 0
+    /// Most jobs to remove each time one finishes. BullMQ uses 1000 for zero.
+    pub limit: u64 = 0
+}
+
+/// What happens to a job once it completes or fails for good.
+@derive(Copy, Eq, Show)
+pub enum Removal {
+    /// Use the worker's setting, which keeps every job by default.
+    Inherit
+    Never
+    Immediate
+    /// Keep this many of the newest jobs.
+    KeepLast(u64)
+    Keep(KeepJobs)
+}
+
+/// How long to wait before retrying a failed job, in milliseconds.
+@derive(Eq, Show)
+pub enum Backoff {
+    Immediate
+    Fixed(u64)
+    /// Doubles with every attempt, starting from this delay.
+    Exponential(u64)
+    /// Computed by the strategy given to [[Worker.run_with]].
+    Custom { name: str, delay_ms: u64 = 0 }
+}
+
+/// What a parent job does when this child fails for good.
+@derive(Copy, Eq, Show)
+pub enum ChildFailure {
+    /// The parent keeps waiting.
+    Block
+    FailParent
+    /// The parent runs right away, even with other children pending.
+    ContinueParent
+    IgnoreDependency
+    RemoveDependency
+}
+
+/// The parent of a job in a flow.
+@derive(Eq, Show)
+pub struct ParentKey {
+    /// `{prefix}:{queue}`.
+    pub queue_key: str
+    pub id: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct JobCounts {
+    pub waiting: u64 = 0
+    pub active: u64 = 0
+    pub delayed: u64 = 0
+    pub prioritized: u64 = 0
+    pub completed: u64 = 0
+    pub failed: u64 = 0
+    pub waiting_children: u64 = 0
+    pub paused: u64 = 0
+}
+
+/// Jobs finished per minute, newest minute first.
+pub struct Metrics {
+    /// Jobs counted since collection began.
+    pub total: u64 = 0
+    pub previous_timestamp_ms: u64 = 0
+    pub previous_total: u64 = 0
+    pub data: Vec<u64> = []
+    /// How many data points exist, however many were asked for.
+    pub data_points: u64 = 0
+}
+
+/// Queue-wide settings. Limits are `.None` until someone sets them.
+pub struct QueueMeta {
+    pub concurrency: Option<u64> = .None
+    pub rate_limit: Option<RateLimit> = .None
+    pub max_event_count: Option<u64> = .None
+    pub paused: bool = false
+    /// Everything else stored there, such as `library`.
+    pub other: Map<str, str>
+}
+
+@derive(Copy, Eq, Show)
+pub struct DependencyCounts {
+    pub processed: u64 = 0
+    pub unprocessed: u64 = 0
+    /// Children that failed with [[ChildFailure.IgnoreDependency]].
+    pub ignored: u64 = 0
+    pub failed: u64 = 0
+}
+
+/// One page of a parent's children, keyed by job key.
+pub struct Dependencies {
+    pub processed: Map<str, std.json.Value>
+    pub unprocessed: Vec<str>
+    /// Zero once there are no more pages.
+    pub next_processed_cursor: u64 = 0
+    pub next_unprocessed_cursor: u64 = 0
+}
+
+pub struct JobLogs {
+    pub lines: Vec<str> = []
+    /// How many lines the job has in total.
+    pub count: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct RetryOptions {
+    pub reset_attempts_made: bool = false
+    pub reset_attempts_started: bool = false
+}
+
+/// At most `max` jobs in every `duration_ms`. A `max` of zero is no limit.
+@derive(Copy, Eq, Show)
+pub struct RateLimit {
+    pub max: u64 = 0
+    pub duration_ms: u64 = 0
+}

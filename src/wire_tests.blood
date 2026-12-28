@@ -1,0 +1,81 @@
+namespace bullmq
+
+test "options use BullMQ's stored names" {
+    let options = JobOptions {
+        delay_ms: 5000
+        attempts: 3
+        backoff: .Exponential(1000)
+        remove_on_complete: .KeepLast(10)
+        remove_on_fail: .Never
+        deduplication: .{ id: "x", ttl_ms: 50 }
+        job_id: "job-1"
+        keep_logs: 7
+        on_failure: .FailParent
+    }
+    assert options_json(options).encode() == r#"{"delay":5000,"attempts":3,"removeOnComplete":10,"removeOnFail":false,"backoff":{"type":"exponential","delay":1000},"de":{"id":"x","ttl":50},"jobId":"job-1","kl":7,"fpof":true}"#
+    assert options_json(JobOptions {}).encode() == "{}"
+}
+
+test "options survive a round trip" {
+    let options = JobOptions {
+        delay_ms: 1
+        priority: 2
+        attempts: 3
+        backoff: .Custom { name: "mine", delay_ms: 4 }
+        lifo: true
+        remove_on_complete: .Immediate
+        remove_on_fail: .Keep(KeepJobs { age_seconds: 5, count: 6, limit: 7 })
+        keep_logs: 8
+        job_id: "nine"
+        timestamp_ms: 10
+        stacktrace_limit: 11
+        parent: .{ queue: "bull:parent", id: "12" }
+        on_failure: .IgnoreDependency
+        deduplication: .{ id: "13", extend: true, replace: true, reschedule: true, keep_last_if_active: true }
+        size_limit: 14
+        repeat: .Some(RepeatOptions { pattern: "* * * * *", count: 15, tz: "Europe/Istanbul" })
+        repeat_job_key: "16"
+        previous_run_ms: 17
+    }
+    assert options_from_json(options_json(options)) == options
+}
+
+test "options written by other clients are understood" {
+    let options = options_from_json(std.json.Value.parse(r#"{"failParentOnFailure":true,"deduplication":{"id":"d"},"keepLogs":3,"backoff":250,"delay":10.5,"unknown":{}}"#)?)
+    assert options.on_failure is .FailParent
+    assert options.deduplication.id == "d"
+    assert options.keep_logs == 3
+    assert options.backoff == .Fixed(250)
+    assert options.delay_ms == 10
+    let custom = options_from_json(std.json.Value.parse(r#"{"backoff":{"type":"myCustom","delay":500}}"#)?)
+    assert custom.backoff == .Custom { name: "myCustom", delay_ms: 500 }
+}
+
+test "msgpack keeps integers, doubles and nesting apart" {
+    let packed = packed_json(std.json.Value.parse(r#"{"a":1,"b":-1,"c":1.5,"d":[null,true,"x"]}"#)?)
+    let .Bytes(bytes) = packed else { assert false; return }
+    assert std.enc.hex_str(bytes) == "84a16101a162ffa163cb3ff8000000000000a16493c0c3a178"
+}
+
+test "queue defaults fill only what the job leaves unset" {
+    let merged = with_defaults(
+        JobOptions { attempts: 1, remove_on_fail: .Never, job_id: "a" },
+        JobOptions { attempts: 5, delay_ms: 9, backoff: .Fixed(3), remove_on_fail: .Immediate, job_id: "b" },
+    )
+    assert merged.attempts == 1
+    assert merged.delay_ms == 9
+    assert merged.backoff == .Fixed(3)
+    assert merged.remove_on_fail == .Never
+    assert merged.job_id == "a"
+}
+
+priv fn refuses(options: JobOptions) -> bool { (try check_job("a", "{\"k\":1}", options)).is_err() }
+
+test "invalid jobs are refused before reaching Redis" {
+    check_job("a", "{}", JobOptions { size_limit: 2 })?
+    assert refuses(JobOptions { size_limit: 6 })
+    assert refuses(JobOptions { job_id: "12" })
+    assert refuses(JobOptions { priority: MAX_PRIORITY + 1 })
+    assert refuses(JobOptions { deduplication: .{ ttl_ms: 5 } })
+    assert refuses(JobOptions { parent: .{ id: "1" } })
+}

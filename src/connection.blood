@@ -1,0 +1,92 @@
+namespace bullmq
+
+/// How to reach Redis. Fields other than `url` win over what the URL says.
+pub struct ConnectionOptions {
+    /// `redis://` or, for TLS, `rediss://`.
+    pub url: str = "redis://127.0.0.1:6379"
+    pub host: str = ""
+    pub port: u16 = 0
+    pub username: str = ""
+    pub password: str = ""
+    pub db: Option<u32> = .None
+    pub tls: bool = false
+    /// PEM certificates to trust instead of the system's. Implies `tls`.
+    pub root_certificates: str = ""
+    /// URLs of some nodes of a Redis Cluster, which replace `url`, `host`,
+    /// `port` and `db`. The others are discovered.
+    ///
+    /// Scripts touch several keys at once, so all keys of a queue must share a
+    /// hash tag: use a prefix such as `{bull}`.
+    pub cluster_nodes: Vec<str> = []
+    /// Most commands in flight at once; more wait for a free connection.
+    pub max_connections: u64 = 4
+    /// The name shown by `CLIENT LIST`.
+    pub client_name: str = ""
+    pub connect_timeout_ms: u64 = 10_000
+    /// How long to wait for a reply, or zero for ever.
+    pub response_timeout_ms: u64 = 10_000
+    pub reconnect: Reconnect = Reconnect {}
+}
+
+/// How often to retry a connection that cannot be made. The delay doubles each
+/// time. A failed command starts over the next time one is sent.
+@derive(Copy, Eq, Show)
+pub struct Reconnect {
+    pub max_retries: u64 = 10
+    pub min_delay_ms: u64 = 100
+    pub max_delay_ms: u64 = 5_000
+}
+
+/// Identifies a connection pool opened with [[Redis.open]].
+@derive(Copy, Eq, Show)
+pub struct Connection { priv serial: u64 }
+
+/// The Redis access that queues, workers and flows run on.
+///
+/// Provide [[Redis.Live]] once, near `main`. Every pool still open when that
+/// `provide` ends is closed with it.
+pub shareable service Redis {
+    /// Opens a pool and connects once, so that a wrong address fails here.
+    fn open(options: ConnectionOptions) -> Connection fails { Error }
+    fn close(connection: Connection)
+    /// Runs one command. In a cluster, `key` picks the node.
+    fn run(connection: Connection, key: str, command: [redis.Arg]) -> redis.Value fails { Error }
+    /// Runs commands in one round trip, inside `MULTI` when `atomic`.
+    fn run_all(connection: Connection, key: str, commands: [Vec<redis.Arg>], atomic: bool) -> Vec<Result<redis.Value, redis.ServerError>> fails { Error }
+    /// Runs a command on every primary that answers.
+    fn run_on_primaries(connection: Connection, command: [redis.Arg]) -> Vec<redis.Value> fails { Error }
+}
+
+pub layer Redis.Live: Redis needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let pools: Pools = pools_new()
+    defer pools_close(move pools)
+
+    fn open(options: ConnectionOptions) -> Connection fails { Error } { pool_open(pools, options)? }
+    fn close(connection: Connection) { pool_close(pools, connection) }
+    fn run(connection: Connection, key: str, command: [redis.Arg]) -> redis.Value fails { Error } { pool_run(pools, connection, key, command)? }
+    fn run_all(connection: Connection, key: str, commands: [Vec<redis.Arg>], atomic: bool) -> Vec<Result<redis.Value, redis.ServerError>> fails { Error } { pool_run_all(pools, connection, key, commands, atomic)? }
+    fn run_on_primaries(connection: Connection, command: [redis.Arg]) -> Vec<redis.Value> fails { Error } { pool_run_on_primaries(pools, connection, command)? }
+}
+
+/// Resolves the options to a single server's settings, or a seed node's.
+priv fn redis_config(options: ConnectionOptions, url: str) -> redis.Config fails { Error } {
+    let config = try { redis.Config.from_url(url)? } catch { e => fail .Redis(e) }
+    let clustered = !options.cluster_nodes.is_empty()
+    if !clustered {
+        if !options.host.is_empty() { config.host = options.host.clone() }
+        if options.port > 0 { config.port = options.port }
+        if options.db is .Some(db) { config.db = db }
+    }
+    if !options.username.is_empty() { config.username = options.username.clone() }
+    if !options.password.is_empty() { config.password = options.password.clone() }
+    if config.tls is .Disable && (options.tls || !options.root_certificates.is_empty()) {
+        config.tls = .Require
+    }
+    // Scripts reply the same way in both protocols, and RESP2 also covers
+    // servers and proxies without `HELLO`.
+    config.protocol = .Resp2
+    config.connect_timeout_ms = options.connect_timeout_ms
+    config.read_timeout_ms = options.response_timeout_ms
+    config.write_timeout_ms = options.response_timeout_ms
+    config
+}

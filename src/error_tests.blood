@@ -1,0 +1,16 @@
+namespace bullmq
+
+test "script codes map to BullMQ's messages" {
+    assert Error.from_script_code(-2) == .Script { code: -2, message: "Job lock does not exist" }
+    assert Error.from_script_code(-6) == .Script { code: -6, message: "Job lock mismatch" }
+    assert Error.from_script_code(-99) == .Script { code: -99, message: "Unknown script error" }
+}
+
+test "processor failures show only their message" {
+    let failed: Error = .Failed("card declined")
+    assert "$failed" == "card declined"
+    let fatal: Error = .Unrecoverable("no such user")
+    assert "$fatal" == "no such user"
+    let limited: Error = .RateLimited { delay_ms: 250 }
+    assert "$limited" == "rate limited (wait 250ms)"
+}

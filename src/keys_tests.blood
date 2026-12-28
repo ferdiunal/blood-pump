@@ -1,0 +1,65 @@
+namespace bullmq
+
+priv fn accepts_id(id: str) -> bool { (try check_job_id(id)).is_ok() }
+
+test "keys follow BullMQ's layout" {
+    let keys = Keys { name: "mail" }
+    assert keys.base() == "bull:mail"
+    assert keys.key("wait") == "bull:mail:wait"
+    assert keys.job("7") == "bull:mail:7"
+    assert key_prefix(keys) == "bull:mail:"
+    assert keys_of(Keys { prefix: "app", name: "mail" }, ["id", "pc"]) == ["app:mail:id", "app:mail:pc"]
+}
+
+test "client names encode the queue like Node.js" {
+    let keys = Keys { name: "test" }
+    assert keys.client_name("") == "bull:dGVzdA=="
+    assert keys.client_name(":w:worker-1") == "bull:dGVzdA==:w:worker-1"
+}
+
+test "queue names and prefixes reject separators" {
+    check_queue_name("mail")?
+    check_prefix("{bull}")?
+    for name in ["", "a:b"] {
+        assert (try check_queue_name(name)).is_err()
+    }
+    for prefix in ["", "tenant:region", ":bull", "bull:"] {
+        assert (try check_prefix(prefix)).is_err()
+    }
+}
+
+test "custom ids cannot look like generated ones" {
+    for id in ["", "job-1", "007", "+1", "1.5", "1a", " 1", "-0", "Infinity"] {
+        assert accepts_id(id)
+    }
+    for id in ["100", "0", "0:1", "-5", "9007199254740992", "123456789012345680000", "NaN"] {
+        assert !accepts_id(id)
+    }
+}
+
+test "integers JavaScript cannot represent are accepted as ids" {
+    for id in ["9007199254740993", "9223372036854775808", "-9223372036854775808", "123456789012345678000", "1000000000000000000000"] {
+        assert accepts_id(id)
+    }
+}
+
+test "custom ids allow separators only in the old repeatable form" {
+    assert accepts_id("repeat:scheduler-id:1700000000000")
+    assert !accepts_id("job:1")
+    assert !accepts_id("a:b:c:d")
+}
+
+test "parent queues may be given with or without the prefix" {
+    assert parent_queue_key("bull", "parent")? == "bull:parent"
+    assert parent_queue_key("bull", "bull:parent")? == "bull:parent"
+    assert (try parent_queue_key("bull", "other:parent")).is_err()
+    assert (try parent_queue_key("bull", "bull:a:b")).is_err()
+}
+
+test "job keys split on their first two separators" {
+    let .Some(key) = split_job_key("bull:mail:repeat:every:1000") else { assert false; return }
+    assert key.prefix == "bull" && key.queue == "mail" && key.id == "repeat:every:1000"
+    for bad in ["", "bull", "bull:mail", ":mail:1", "bull::1", "bull:mail:"] {
+        assert split_job_key(bad).is_none()
+    }
+}

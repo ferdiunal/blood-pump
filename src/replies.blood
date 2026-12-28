@@ -1,0 +1,49 @@
+/// Reading Redis replies.
+namespace bullmq
+
+priv fn reply_text(value: redis.Value) -> Option<str> {
+    match value {
+        .Bulk(bytes) => .Some(bytes_text(bytes)),
+        .SimpleString(text) | .BigNumber(text) => .Some(text.clone()),
+        .Int(number) => .Some("$number"),
+        .Double(number) => .Some("$number"),
+        _ => .None,
+    }
+}
+
+/// Replaces invalid UTF-8, which only another client could have stored.
+priv fn bytes_text(bytes: [u8]) -> str {
+    std.bytes.to_str(bytes) ?? std.text.from_utf8_lossy(bytes)
+}
+
+priv fn reply_i64(value: redis.Value) -> Option<i64> {
+    match value {
+        .Int(number) => .Some(number),
+        .Bulk(_) | .SimpleString(_) => (try std.num.parse_i64(reply_text(value) ?? "")).ok(),
+        _ => .None,
+    }
+}
+
+priv fn reply_u64(value: redis.Value) -> u64 { std.num.max(reply_i64(value) ?? 0, 0).to_u64() }
+
+/// The items of an array reply, or none for anything else.
+priv fn reply_items(move value: redis.Value) -> Vec<redis.Value> {
+    match move value { .Array(items) | .Set(items) | .Push(items) => items, _ => [] }
+}
+
+priv fn reply_texts(value: redis.Value) -> Vec<str> {
+    let .Array(items) = value else { return [] }
+    [text for item in items if reply_text(item) is .Some(text)]
+}
+
+/// A hash sent as alternating fields and values.
+priv fn reply_hash(value: redis.Value) -> Map<str, str> {
+    let hash: Map<str, str> = Map.new()
+    let .Array(items) = value else { return hash }
+    let i: u64 = 0
+    while i + 1 < items.len() {
+        if reply_text(items[i]) is .Some(key) { hash.insert(key, reply_text(items[i + 1]) ?? "") }
+        i += 2
+    }
+    hash
+}

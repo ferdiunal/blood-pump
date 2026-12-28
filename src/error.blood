@@ -1,0 +1,109 @@
+namespace bullmq
+
+/// Everything that can go wrong while talking to a queue.
+///
+/// Processors return these too: [[Error.Failed]] is an ordinary failure that is
+/// retried while attempts remain, [[Error.Unrecoverable]] skips the remaining
+/// attempts, and [[Error.Delayed]], [[Error.Waiting]], [[Error.WaitingChildren]]
+/// and [[Error.RateLimited]] tell the worker that the processor already moved,
+/// or wants to move, the job somewhere else.
+@derive(Eq)
+pub enum Error {
+    Redis(redis.Error)
+    Json(str)
+    /// A negative reply from one of BullMQ's Lua scripts; see [[ScriptCode]].
+    Script { code: i64, message: str }
+    JobNotFound(str)
+    JobLocked(str)
+    JobLockMissing(str)
+    JobNotInState { id: str, state: str }
+    RateLimited { delay_ms: u64 }
+    InvalidConfig(str)
+    WorkerClosed
+    ConnectionClosed
+    Failed(str)
+    Unrecoverable(str)
+    /// The processor called [[Job.move_to_delayed]].
+    Delayed
+    /// The processor called [[Job.move_to_wait]].
+    Waiting
+    /// The processor called [[Job.move_to_waiting_children]].
+    WaitingChildren
+}
+
+/// Reply codes shared by BullMQ's Lua scripts.
+@derive(Copy, Eq, Show)
+pub enum ScriptCode {
+    JobMissing
+    LockMissing
+    NotInState
+    PendingDependencies
+    ParentMissing
+    LockMismatch
+    ParentCannotBeReplaced
+    BelongsToScheduler
+    FailedChildren
+    SchedulerJobIdCollision
+    SchedulerSlotsBusy
+    Unknown
+}
+
+pub fn ScriptCode.from_code(code: i64) -> ScriptCode {
+    if code == -1 { return .JobMissing }
+    if code == -2 { return .LockMissing }
+    if code == -3 { return .NotInState }
+    if code == -4 { return .PendingDependencies }
+    if code == -5 { return .ParentMissing }
+    if code == -6 { return .LockMismatch }
+    if code == -7 { return .ParentCannotBeReplaced }
+    if code == -8 { return .BelongsToScheduler }
+    if code == -9 { return .FailedChildren }
+    if code == -10 { return .SchedulerJobIdCollision }
+    if code == -11 { return .SchedulerSlotsBusy }
+    .Unknown
+}
+
+pub fn ScriptCode.message(code: ScriptCode) -> str {
+    match code {
+        .JobMissing => "Job does not exist",
+        .LockMissing => "Job lock does not exist",
+        .NotInState => "Job is not in the expected state",
+        .PendingDependencies => "Job has pending dependencies",
+        .ParentMissing => "Parent job does not exist",
+        .LockMismatch => "Job lock mismatch",
+        .ParentCannotBeReplaced => "Parent job cannot be replaced",
+        .BelongsToScheduler => "Job belongs to a job scheduler",
+        .FailedChildren => "Job has failed children",
+        .SchedulerJobIdCollision => "Scheduler job id collision",
+        .SchedulerSlotsBusy => "Scheduler job slots are busy",
+        .Unknown => "Unknown script error",
+    }
+}
+
+/// The error for a negative script reply.
+pub fn Error.from_script_code(code: i64) -> Error {
+    .Script { code, message: ScriptCode.from_code(code).message() }
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Redis(e) => s.push("redis error: $e"),
+            .Json(m) => s.push("serialization error: $m"),
+            .Script { code, message } => s.push("script error: $message (code: $code)"),
+            .JobNotFound(id) => s.push("job not found: $id"),
+            .JobLocked(id) => s.push("job is locked: $id"),
+            .JobLockMissing(id) => s.push("job $id lock does not exist"),
+            .JobNotInState { id, state } => s.push("job $id is not in state $state"),
+            .RateLimited { delay_ms } => s.push("rate limited (wait ${delay_ms}ms)"),
+            .InvalidConfig(m) => s.push("invalid configuration: $m"),
+            .WorkerClosed => s.push("worker closed"),
+            .ConnectionClosed => s.push("connection closed"),
+            // Bare, because these become a job's `failedReason` verbatim.
+            .Failed(m) | .Unrecoverable(m) => s.push(m),
+            .Delayed => s.push("delayed"),
+            .Waiting => s.push("waiting"),
+            .WaitingChildren => s.push("waiting-children"),
+        }
+    }
+}

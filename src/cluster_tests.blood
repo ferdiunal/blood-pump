@@ -1,0 +1,28 @@
+namespace bullmq
+
+test "keys hash to the slots Redis assigns" {
+    assert crc16("123456789") == 0x31c3
+    assert key_slot("foo") == 12182
+    assert key_slot("{user1000}.following") == key_slot("{user1000}.followers")
+    assert key_slot("foo{}{bar}") == crc16("foo{}{bar}") % 16_384
+    assert key_slot("foo{{bar}}zap") == key_slot("{bar")
+}
+
+priv fn slot_node(port: i64) -> redis.Value {
+    .Array([.Bulk(std.bytes.of_str("10.0.0.1")), .Int(port), .Bulk(std.bytes.of_str("id"))])
+}
+
+test "only primaries are taken from the slot map" {
+    let slots = parse_slots(.Array([.Array([.Int(0), .Int(5460), slot_node(7000), slot_node(7001)])]), "seed")
+    assert slots.len() == 1
+    assert slots[0].node == "10.0.0.1:7000" && slots[0].last == 5460
+    assert node_in(slots, "foo") == "10.0.0.1:7000"
+    assert node_in([], "foo") == ""
+}
+
+test "node addresses split at the last colon" {
+    assert split_node("example.com:7000")? == ("example.com", 7000u16)
+    assert split_node("[::1]:7000")? == ("::1", 7000u16)
+    assert split_node(":7000")? == ("", 7000u16)
+    assert (try split_node("example.com")).is_err()
+}

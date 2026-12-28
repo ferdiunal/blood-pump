@@ -1,0 +1,128 @@
+namespace bullmq
+
+/// The largest [[JobOptions.priority]]; zero is no priority at all.
+pub const MAX_PRIORITY: u64 = 2_097_151
+
+/// How a job is queued and what happens when it finishes.
+///
+/// A field left at its default takes the queue's default from
+/// [[QueueOptions.job]] when there is one.
+@derive(Eq)
+pub struct JobOptions {
+    pub delay_ms: u64 = 0
+    /// 1 runs first. Jobs without a priority run before all others.
+    pub priority: u64 = 0
+    /// How often the job may run in total.
+    pub attempts: u64 = 0
+    pub backoff: Backoff = .Immediate
+    /// Run before the jobs already waiting.
+    pub lifo: bool = false
+    pub remove_on_complete: Removal = .Inherit
+    pub remove_on_fail: Removal = .Inherit
+    /// Most log lines to keep, or zero for all.
+    pub keep_logs: u64 = 0
+    /// Adding a second job with the same id does nothing. Integers are reserved
+    /// for generated ids.
+    pub job_id: str = ""
+    /// When the job was created. Defaults to now.
+    pub timestamp_ms: u64 = 0
+    /// Most stack traces to keep, or zero for all.
+    pub stacktrace_limit: u64 = 0
+    pub parent: Parent = Parent {}
+    pub on_failure: ChildFailure = .Block
+    pub deduplication: Deduplication = Deduplication {}
+    /// Refuse the job when its encoded data has more bytes than this.
+    pub size_limit: u64 = 0
+    /// Set on jobs made by a scheduler.
+    pub repeat: Option<RepeatOptions> = .None
+    pub repeat_job_key: str = ""
+    pub previous_run_ms: u64 = 0
+}
+
+/// Makes the new job a child of one that is waiting for its children.
+@derive(Eq, Show)
+pub struct Parent {
+    /// The parent's queue, either `queue` or `{prefix}:queue`.
+    pub queue: str = ""
+    pub id: str = ""
+}
+
+/// Drops new jobs while another with the same `id` is still going.
+@derive(Eq, Show)
+pub struct Deduplication {
+    pub id: str = ""
+    /// Stop deduplicating after this long, rather than when the job finishes.
+    pub ttl_ms: u64 = 0
+    /// Restart the TTL whenever a job is dropped.
+    pub extend: bool = false
+    /// Replace the existing job while it is still delayed.
+    pub replace: bool = false
+    /// Give the existing job the new delay while it is still delayed, keeping
+    /// its id and data. `replace` takes precedence.
+    pub reschedule: bool = false
+    /// Remember the newest data while the existing job is active, and add one
+    /// more job with it afterwards.
+    pub keep_last_if_active: bool = false
+}
+
+/// The schedule a repeated job came from.
+@derive(Eq, Show)
+pub struct RepeatOptions {
+    pub pattern: str = ""
+    pub every_ms: u64 = 0
+    pub offset_ms: u64 = 0
+    pub count: u64 = 0
+    pub limit: u64 = 0
+    pub start_date_ms: u64 = 0
+    pub end_date_ms: u64 = 0
+    /// IANA time zone name.
+    pub tz: str = ""
+}
+
+priv fn backoff_or(backoff: Backoff, fallback: Backoff) -> Backoff {
+    if backoff is .Immediate { fallback.clone() } else { backoff.clone() }
+}
+
+priv fn removal_or(removal: Removal, fallback: Removal) -> Removal {
+    if removal is .Inherit { fallback } else { removal }
+}
+
+priv fn number_or(number: u64, fallback: u64) -> u64 {
+    if number == 0 { fallback } else { number }
+}
+
+/// Fills the unset options of `job` from `defaults`.
+///
+/// Options tied to a single job, such as its id or parent, have no defaults.
+priv fn with_defaults(job: JobOptions, defaults: JobOptions) -> JobOptions {
+    JobOptions {
+        delay_ms: number_or(job.delay_ms, defaults.delay_ms)
+        priority: number_or(job.priority, defaults.priority)
+        attempts: number_or(job.attempts, defaults.attempts)
+        backoff: backoff_or(job.backoff, defaults.backoff)
+        lifo: job.lifo || defaults.lifo
+        remove_on_complete: removal_or(job.remove_on_complete, defaults.remove_on_complete)
+        remove_on_fail: removal_or(job.remove_on_fail, defaults.remove_on_fail)
+        keep_logs: number_or(job.keep_logs, defaults.keep_logs)
+        stacktrace_limit: number_or(job.stacktrace_limit, defaults.stacktrace_limit)
+        size_limit: number_or(job.size_limit, defaults.size_limit)
+        ..job.clone()
+    }
+}
+
+/// Applies BullMQ's client-side checks before anything reaches Redis.
+priv fn check_job(name: str, data: str, options: JobOptions) fails { Error } {
+    if options.size_limit > 0 && data.len() > options.size_limit {
+        fail .InvalidConfig("The size of job $name exceeds the limit ${options.size_limit} bytes")
+    }
+    check_job_id(options.job_id)?
+    if options.priority > MAX_PRIORITY {
+        fail .InvalidConfig("Priority should be between 0 and $MAX_PRIORITY")
+    }
+    if options.deduplication.id.is_empty() && options.deduplication != (Deduplication {}) {
+        fail .InvalidConfig("Deduplication id must be provided")
+    }
+    if options.parent.id.is_empty() != options.parent.queue.is_empty() {
+        fail .InvalidConfig("Parent needs both a queue and an id")
+    }
+}

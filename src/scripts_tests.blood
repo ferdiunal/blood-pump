@@ -1,0 +1,44 @@
+namespace bullmq
+
+test "embedded scripts carry the digest of their source" {
+    assert std.enc.hex_str(std.crypto.sha1(SCRIPT_EXTEND_LOCK.source)) == SCRIPT_EXTEND_LOCK.sha
+    assert SCRIPT_MOVE_TO_FINISHED.keys == 14
+}
+
+priv fn script_of(source: str) -> Script {
+    Script { name: "test", keys: 1, sha: std.enc.hex_str(std.crypto.sha1(source)), source: source.clone() }
+}
+
+priv fn is_loaded(connection: Connection, script: Script) -> bool needs { Redis } fails { Error } {
+    reply_items(Redis.run(connection, "", command("SCRIPT EXISTS ${script.sha}"))?)[0] == .Int(1)
+}
+
+test "an unknown script is sent once and then runs by digest" {
+    provide { std.sys.Host, Redis.Live } {
+        let connection = Redis.open(test_connection())?
+        // A fresh comment makes a digest the server cannot have seen.
+        let script = script_of("return ARGV[1] -- ${std.Uuid.v4()?.text()}")
+        assert !is_loaded(connection, script)?
+        assert run_script(connection, script, ["bullmq-test"], [.Str("a")])? == .Bulk(std.bytes.of_str("a"))
+        assert is_loaded(connection, script)?
+        assert run_script(connection, script, ["bullmq-test"], [.Str("b")])? == .Bulk(std.bytes.of_str("b"))
+    }
+}
+
+test "scripts can be loaded ahead of a pipeline" {
+    provide { std.sys.Host, Redis.Live } {
+        let connection = Redis.open(test_connection())?
+        let script = script_of("return 1 -- ${std.Uuid.v4()?.text()}")
+        load_scripts(connection, "bullmq-test", [script.clone()])?
+        assert is_loaded(connection, script)?
+        assert (try load_scripts(connection, "bullmq-test", [script_of("not lua")])).is_err()
+    }
+}
+
+test "negative replies become script errors" {
+    provide { std.sys.Host, Redis.Live } {
+        let connection = Redis.open(test_connection())?
+        let failed = try run_script_checked(connection, script_of("return -3"), ["bullmq-test"], [])
+        assert failed is .Err(.Script { code: -3, .. })
+    }
+}

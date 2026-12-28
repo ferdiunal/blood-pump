@@ -1,0 +1,131 @@
+/// Redis Cluster: which node serves a key, and following redirects.
+namespace bullmq
+
+/// Consecutive hash slots served by one primary.
+priv struct SlotRange {
+    priv first: u64
+    priv last: u64
+    /// `host:port`.
+    priv node: str
+}
+
+/// CRC-16/XMODEM, which Redis hashes keys with.
+priv fn crc16(data: [u8]) -> u64 {
+    let crc: u64 = 0
+    for i in 0..data.len() {
+        crc = crc ^ (data[i].to_u64() << 8)
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 { ((crc << 1) ^ 0x1021) & 0xffff } else { (crc << 1) & 0xffff }
+        }
+    }
+    crc
+}
+
+/// The hash slot of `key`. Only a non-empty `{tag}` counts when there is one.
+priv fn key_slot(key: str) -> u64 {
+    let open = key.find("{") ?? return crc16(key) % 16_384
+    let close = key.find_from("}", open + 1) ?? return crc16(key) % 16_384
+    if close == open + 1 { return crc16(key) % 16_384 }
+    crc16(key[open + 1..close]) % 16_384
+}
+
+/// Splits `host:port`, where the host may be an IPv6 address or missing.
+priv fn split_node(node: str) -> (str, u16) fails { Error } {
+    let colon = node.len()
+    while colon > 0 && node.byte(colon - 1) != ':' { colon -= 1 }
+    let port = std.num.parse_u64(node[colon..node.len()]) ?? 0
+    if colon == 0 || port == 0 || port > 65_535 { fail .InvalidConfig("bad cluster node address: $node") }
+    let host: view str = node[0..colon - 1]
+    if host.starts_with("[") && host.ends_with("]") { return ("${host[1..host.len() - 1]}", port.to_u16()) }
+    ("$host", port.to_u16())
+}
+
+/// Reads the primaries out of a `CLUSTER SLOTS` reply. A node may leave its own
+/// host empty, in which case it is the one that was `asked`.
+priv fn parse_slots(reply: redis.Value, asked: str) -> Vec<SlotRange> {
+    let ranges: Vec<SlotRange> = []
+    let .Array(entries) = reply else { return ranges }
+    for entry in entries {
+        let .Array(fields) = entry else { continue }
+        if fields.len() < 3 { continue }
+        let .Array(primary) = fields[2] else { continue }
+        if primary.len() < 2 { continue }
+        let host = reply_text(primary[0]) ?? ""
+        let port = reply_i64(primary[1]) ?? 0
+        ranges.push(SlotRange {
+            first: std.num.max(reply_i64(fields[0]) ?? 0, 0).to_u64()
+            last: std.num.max(reply_i64(fields[1]) ?? 0, 0).to_u64()
+            node: "${if host.is_empty() { asked } else { host }}:$port"
+        })
+    }
+    ranges
+}
+
+/// Asks the known nodes in turn where every slot lives.
+priv fn cluster_refresh(pools: Pools, connection: Connection) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let failure: Error = .ConnectionClosed
+    for node in cluster_candidates(pools, connection)? {
+        let (host, _) = split_node(node)?
+        let asked = try with_client(pools, connection, node) { mut client => try client.cmd([.Str("CLUSTER"), .Str("SLOTS")]) }
+        match move asked {
+            .Ok(.Ok(reply)) => {
+                let slots = parse_slots(reply, host)
+                if !slots.is_empty() {
+                    std.sync.Shared.with_mutex(pools.state) { mut state =>
+                        if pool_index(state, connection) is .Some(index) { state.pools[index].slots = slots }
+                    }
+                    return
+                }
+            }
+            .Ok(.Err(e)) => failure = .Redis(e),
+            .Err(e) => failure = e,
+        }
+    }
+    fail failure
+}
+
+/// Every primary known so far, then the seed nodes.
+priv fn cluster_candidates(pools: Pools, connection: Connection) -> Vec<str> fails { Error } {
+    let (known, seeds): (Vec<str>, Vec<str>) = std.sync.Shared.with_mutex(pools.state) { mut state =>
+        match pool_index(state, connection) {
+            .Some(index) => (primaries_of(state.pools[index].slots), state.pools[index].options.cluster_nodes.clone()),
+            .None => ([], []),
+        }
+    }
+    for seed in seeds {
+        let config = try { redis.Config.from_url(seed)? } catch { e => fail .Redis(e) }
+        let node = "${config.host}:${config.port}"
+        if !known.contains(node) { known.push(node) }
+    }
+    known
+}
+
+priv fn primaries_of(slots: [SlotRange]) -> Vec<str> {
+    let nodes: Vec<str> = []
+    for range in slots {
+        if !nodes.contains(range.node) { nodes.push(range.node.clone()) }
+    }
+    nodes
+}
+
+/// Where to send a command about `key`. Empty outside a cluster.
+priv fn node_for(pools: Pools, connection: Connection, key: str) -> str fails { Error } {
+    let found: Option<str> = std.sync.Shared.with_mutex(pools.state) { mut state =>
+        match pool_index(state, connection) {
+            .Some(index) => .Some(node_in(state.pools[index].slots, key)),
+            .None => .None,
+        }
+    }
+    found ?? fail .ConnectionClosed
+}
+
+priv fn node_in(slots: [SlotRange], key: str) -> str {
+    if slots.is_empty() { return "" }
+    if !key.is_empty() {
+        let slot = key_slot(key)
+        for range in slots {
+            if slot >= range.first && slot <= range.last { return range.node.clone() }
+        }
+    }
+    slots[0].node.clone()
+}

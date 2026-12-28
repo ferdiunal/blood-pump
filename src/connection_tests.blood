@@ -1,0 +1,92 @@
+namespace bullmq
+
+/// The server that integration tests run against.
+priv fn test_connection() -> ConnectionOptions needs { std.sys.Env } {
+    ConnectionOptions { url: std.sys.Env.var("REDIS_URL") ?? "redis://127.0.0.1:6379" }
+}
+
+/// Splits `text` at spaces, like `redis-cli`.
+priv fn command(text: str) -> Vec<redis.Arg> { [.Str(word.clone()) for word in text.split(" ")] }
+
+test "fields win over the connection URL" {
+    let config = redis_config(
+        ConnectionOptions { host: "example.com", port: 7000, username: "ann", password: "p@ss", db: .Some(3), tls: true },
+        "redis://bob:secret@localhost:6379/1",
+    )?
+    assert config.host == "example.com" && config.port == 7000
+    assert config.username == "ann" && config.password == "p@ss"
+    assert config.db == 3 && config.tls is .Require
+    let plain = redis_config(ConnectionOptions {}, "redis://bob:secret@localhost:6380/1")?
+    assert plain.host == "localhost" && plain.port == 6380 && plain.password == "secret" && plain.db == 1
+    assert plain.tls is .Disable
+}
+
+test "a command round-trips through the pool" {
+    provide { std.sys.Host, Redis.Live } {
+        let connection = Redis.open(test_connection())?
+        assert Redis.run(connection, "", command("ECHO hi"))?.into_str()? == "hi"
+        Redis.close(connection)
+        assert (try Redis.run(connection, "", command("PING"))) is .Err(.ConnectionClosed)
+    }
+}
+
+test "server errors leave the connection usable" {
+    provide { std.sys.Host, Redis.Live } {
+        let connection = Redis.open(ConnectionOptions { max_connections: 1, ..test_connection() })?
+        let id = Redis.run(connection, "", command("CLIENT ID"))?
+        assert (try Redis.run(connection, "", command("NOPE"))) is .Err(.Redis(.Server(_)))
+        assert Redis.run(connection, "", command("CLIENT ID"))? == id
+    }
+}
+
+test "a lost connection fails one command and then recovers" {
+    provide { std.sys.Host, Redis.Live } {
+        let connection = Redis.open(ConnectionOptions { max_connections: 1, ..test_connection() })?
+        let other = Redis.open(test_connection())?
+        let id = reply_text(Redis.run(connection, "", command("CLIENT ID"))?) ?? ""
+        let _ = Redis.run(other, "", command("CLIENT KILL ID $id"))?
+        assert (try Redis.run(connection, "", command("PING"))).is_err()
+        assert Redis.run(connection, "", command("PING"))? == .SimpleString("PONG")
+    }
+}
+
+test "transactions reply per command" {
+    provide { std.sys.Host, Redis.Live } {
+        let connection = Redis.open(test_connection())?
+        let key = "bullmq-test:tx:${std.Uuid.v4()?.text()}"
+        let replies = Redis.run_all(connection, key, [
+            command("SET $key 1"),
+            command("LPUSH $key x"),
+            command("INCR $key"),
+            command("DEL $key"),
+        ], true)?
+        assert replies.len() == 4
+        assert replies[0] == .Ok(.SimpleString("OK"))
+        assert replies[1].is_err()
+        assert replies[2] == .Ok(.Int(2))
+        assert Redis.run_all(connection, key, [command("PING"), command("ECHO x")], false)?.len() == 2
+        assert (try Redis.run_all(connection, key, [command("NOPE")], true)).is_err()
+        assert Redis.run(connection, key, command("PING"))? == .SimpleString("PONG")
+    }
+}
+
+test "unreachable servers fail after the configured retries" {
+    provide { std.sys.Host, Redis.Live } {
+        let started = std.sys.Clock.now()
+        let opened = try Redis.open(ConnectionOptions { host: "127.0.0.1", port: 1, reconnect: .{ max_retries: 2, min_delay_ms: 20 } })
+        assert opened is .Err(.Redis(_))
+        assert std.sys.Clock.now() - started >= 60_000_000
+    }
+}
+
+test "more callers than connections take turns" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let connection = Redis.open(ConnectionOptions { max_connections: 2, ..test_connection() })?
+        let key = "bullmq-test:turns:${std.Uuid.v4()?.text()}"
+        std.tasks.par_for([0u64, 1, 2, 3, 4, 5, 6, 7]) { _ =>
+            for _ in 0..25 { let _ = try Redis.run(connection, key, command("INCR $key")) }
+        }
+        assert reply_text(Redis.run(connection, key, command("GET $key"))?) == .Some("200")
+        let _ = Redis.run(connection, key, command("DEL $key"))?
+    }
+}

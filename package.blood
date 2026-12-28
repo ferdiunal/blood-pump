@@ -1,0 +1,18 @@
+/// A Redis-backed job queue for Blood, compatible with BullMQ.
+Package {
+    name: "bullmq"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Clock, .Fs, .Net, .Random, .Env, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "redis", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "msgpack", source: .Blood }
+        Dep { name: "time", source: .Blood, caps: [.Fs] }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+    ]
+    grants: [
+        Grant { via: ["redis", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    toolchain: "0.0.25"
+}

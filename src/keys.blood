@@ -1,0 +1,138 @@
+namespace bullmq
+
+/// Names the Redis keys of one queue: `{prefix}:{name}:{suffix}`.
+@derive(Eq, Show)
+pub struct Keys {
+    pub prefix: str = "bull"
+    pub name: str
+}
+
+/// `{prefix}:{name}`, which also identifies the queue in flows.
+pub fn Keys.base(k: Keys) -> str { "${k.prefix}:${k.name}" }
+
+/// The key called `suffix`, such as `wait`, `active` or `meta`.
+pub fn Keys.key(k: Keys, suffix: str) -> str { "${k.prefix}:${k.name}:$suffix" }
+
+pub fn Keys.job(k: Keys, id: str) -> str { k.key(id) }
+
+/// The connection name a worker registers, so that every BullMQ client can find
+/// it: `{prefix}:{base64(name)}{suffix}`.
+pub fn Keys.client_name(k: Keys, suffix: str) -> str {
+    "${k.prefix}:${std.enc.base64_str(k.name, .Standard)}$suffix"
+}
+
+/// The `KEYS` of a script, in the order given.
+priv fn keys_of(k: Keys, suffixes: [str]) -> Vec<str> {
+    [k.key(suffix) for suffix in suffixes]
+}
+
+/// The prefix every script uses to build job keys: `{prefix}:{name}:`.
+priv fn key_prefix(k: Keys) -> str { k.key("") }
+
+priv fn check_queue_name(name: str) fails { Error } {
+    if name.is_empty() { fail .InvalidConfig("Queue name must be provided") }
+    if name.contains(":") { fail .InvalidConfig("Queue name cannot contain :") }
+}
+
+/// Neither prefix nor queue name may contain `:`, so the first two separators
+/// of a job key always end them, however many the job id has.
+priv fn check_prefix(prefix: str) fails { Error } {
+    if prefix.is_empty() || prefix.contains(":") {
+        fail .InvalidConfig("Prefix must be non-empty and cannot contain :")
+    }
+}
+
+/// Applies BullMQ's rules for ids chosen by the caller.
+///
+/// Integers would eventually collide with generated ids. A `:` makes the job
+/// key ambiguous, except in the three-part ids of old repeatable jobs.
+priv fn check_job_id(id: str) fails { Error } {
+    if id.is_empty() { return }
+    if id == "0" || id.starts_with("0:") {
+        fail .InvalidConfig("JobId cannot be '0' or start with '0:'")
+    }
+    if is_js_integer(id) { fail .InvalidConfig("Custom Id cannot be integers") }
+    if id.contains(":") && id.split(":").len() != 3 {
+        fail .InvalidConfig("Custom Id cannot contain :")
+    }
+}
+
+/// Whether JavaScript's `String(parseInt(id, 10)) === id`, the test BullMQ
+/// applies. It goes through a double, so `9007199254740993` is not an integer
+/// by this rule, and `NaN` is.
+priv fn is_js_integer(id: str) -> bool {
+    if id == "NaN" { return true }
+    let negative = id.starts_with("-")
+    let digits: view str = if negative { id[1..id.len()] } else { id }
+    // Above 21 digits JavaScript switches to exponents, which never match.
+    if digits.is_empty() || digits.len() > 21 { return false }
+    for i in 0..digits.len() {
+        let c = digits.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    if digits.byte(0) == '0' { return digits.len() == 1 && !negative }
+    if digits.len() <= 15 { return true }
+    let value = std.num.parse_f64(digits) ?? 0.0
+    value < 1e21 && js_integer_text(value) == digits
+}
+
+/// How JavaScript prints a positive integral double below `1e21`: the shortest
+/// digits that round-trip, padded with zeros.
+priv fn js_integer_text(value: f64) -> str {
+    let digits: str = ""
+    let exponent: i64 = 0
+    let point: Option<u64> = .None
+    let shown = "$value"
+    let i: u64 = 0
+    while i < shown.len() {
+        let c = shown.byte(i)
+        if c == '.' {
+            point = .Some(digits.len())
+        } else if c == 'e' || c == 'E' {
+            let rest = if shown.byte(i + 1) == '+' { i + 2 } else { i + 1 }
+            exponent = std.num.parse_i64(shown[rest..shown.len()]) ?? 0
+            break
+        } else if c >= '0' && c <= '9' {
+            digits.push_byte(c)
+        }
+        i += 1
+    }
+    let whole = (point ?? digits.len()).to_i64() + exponent
+    while digits.len().to_i64() > whole && digits.ends_with("0") {
+        digits = digits[0..digits.len() - 1].clone()
+    }
+    while digits.len().to_i64() < whole { digits.push("0") }
+    digits
+}
+
+/// Turns a parent's queue, named either `queue` or `{prefix}:queue`, into the
+/// latter.
+priv fn parent_queue_key(prefix: str, queue: str) -> str fails { Error } {
+    let qualified = "$prefix:"
+    if queue.starts_with(qualified) {
+        check_queue_name(queue[qualified.len()..queue.len()])?
+        return queue.clone()
+    }
+    check_queue_name(queue)?
+    "$qualified$queue"
+}
+
+/// A job key taken apart again.
+priv struct JobKey {
+    priv prefix: str
+    priv queue: str
+    priv id: str
+}
+
+/// Splits `{prefix}:{queue}:{id}` on its first two separators, keeping any
+/// others in the id. `.None` when a part is missing.
+priv fn split_job_key(key: str) -> Option<JobKey> {
+    let first = key.find(":") ?? return .None
+    let second = key.find_from(":", first + 1) ?? return .None
+    if first == 0 || second == first + 1 || second + 1 == key.len() { return .None }
+    .Some(JobKey {
+        prefix: key[0..first].clone()
+        queue: key[first + 1..second].clone()
+        id: key[second + 1..key.len()].clone()
+    })
+}

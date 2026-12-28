@@ -1,0 +1,57 @@
+/// Running BullMQ's Lua scripts.
+namespace bullmq
+
+/// One of BullMQ's Lua commands: its source, SHA-1 digest and key count.
+priv struct Script {
+    priv name: str
+    priv keys: u64
+    priv sha: str
+    priv source: str
+}
+
+/// `EVALSHA` for `script`, ready for [[Redis.run]] or [[Redis.run_all]].
+priv fn script_command(script: Script, keys: [str], move args: Vec<redis.Arg>) -> Vec<redis.Arg> {
+    assert keys.len() == script.keys
+    let command: Vec<redis.Arg> = [.Str("EVALSHA"), .Str(script.sha.clone()), .Uint(script.keys)]
+    for key in keys { command.push(.Str("$key")) }
+    command.append_move(move args)
+    command
+}
+
+/// Runs `script` by digest, sending its source only when the server does not
+/// know it yet.
+priv fn run_script(connection: Connection, script: Script, keys: [str], move args: Vec<redis.Arg>) -> redis.Value needs { Redis } fails { Error } {
+    let command = script_command(script, keys, move args)
+    match try Redis.run(connection, keys[0], command) {
+        .Ok(reply) => reply,
+        .Err(.Redis(.Server(e))) if e.is_noscript() => {
+            command[0] = .Str("EVAL")
+            command[1] = .Str(script.source.clone())
+            Redis.run(connection, keys[0], command)?
+        }
+        .Err(e) => fail e,
+    }
+}
+
+/// [[run_script]], failing on a negative reply.
+priv fn run_script_checked(connection: Connection, script: Script, keys: [str], move args: Vec<redis.Arg>) -> redis.Value needs { Redis } fails { Error } {
+    let reply = run_script(connection, script, keys, move args)?
+    if reply is .Int(code) {
+        if code < 0 { fail Error.from_script_code(code) }
+    }
+    reply
+}
+
+/// Makes sure the server knows `scripts`, whose failures inside a pipeline
+/// could not be retried one by one.
+priv fn load_scripts(connection: Connection, key: str, scripts: [Script]) needs { Redis } fails { Error } {
+    let loads: Vec<Vec<redis.Arg>> = [[.Str("SCRIPT"), .Str("LOAD"), .Str(script.source.clone())] for script in scripts]
+    for reply in Redis.run_all(connection, key, loads, false)? {
+        if reply is .Err(e) { fail .Redis(.Server(e.clone())) }
+    }
+}
+
+priv fn text_arg(text: str) -> redis.Arg { .Str("$text") }
+
+/// Milliseconds since the Unix epoch.
+priv fn now_ms() -> u64 needs { std.sys.Clock } { (std.time.wall_ns() / 1_000_000).to_u64() }
