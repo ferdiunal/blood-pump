@@ -216,7 +216,7 @@ pub fn Job.move_to_waiting_children(job: Job, child: str = "") -> bool needs { R
     let keys = keys_of(k, ["active", "waiting-children"])
     keys.append_move([key.clone(), "$key:dependencies", "$key:unsuccessful", k.key("stalled"), k.key("events")])
     let args: Vec<redis.Arg> = [text_arg(job.claim.token), text_arg(child), .Uint(now_ms()), text_arg(job.id), .Str(key_prefix(k))]
-    let code = reply_i64(run_script(job.connection, SCRIPT_MOVE_TO_WAITING_CHILDREN, keys, args)?) ?? 0
+    let code = reply_i64(run_leaving(job, SCRIPT_MOVE_TO_WAITING_CHILDREN, keys, args)?) ?? 0
     if code == -9 {
         fail .Unrecoverable("Cannot complete job ${job.id} because it has at least one failed child. moveToWaitingChildren")
     }

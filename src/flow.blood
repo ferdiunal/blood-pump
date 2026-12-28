@@ -97,7 +97,7 @@ pub fn FlowProducer.add_bulk(flows: FlowProducer, trees: [FlowJob]) -> Vec<FlowN
     let at: u64 = 0
     for i in 0..nodes.len() {
         nodes[i].job.id = added_root(nodes[i].job, slot_reply(replies[at])?)?
-        at += 1
+        at += commands_of(nodes[i])
         check_children(nodes[i].children, replies, mut at)?
     }
     nodes
@@ -147,7 +147,7 @@ priv fn plan_job(flows: FlowProducer, mut plan: FlowPlan, flow: FlowJob, parent:
         timestamp_ms: number_or(options.timestamp_ms, now_ms())
         options
     }
-    plan.add(add_script(kind), add_keys(keys, kind), add_args(keys, job, parent is .Some(_)))
+    for call in add_calls(keys, job, kind, parent is .Some(_)) { plan.add(call.script, call.keys, call.args.clone()) }
     let node = FlowNode { job: added_job(flows.connection, keys, id, job) }
     if has_children {
         let own = ParentKey { queue_key: keys.base(), id }
@@ -155,6 +155,12 @@ priv fn plan_job(flows: FlowProducer, mut plan: FlowPlan, flow: FlowJob, parent:
         for child in flow.children { node.children.push(plan_job(flows, mut plan, child, .Some(own.clone()))?) }
     }
     node
+}
+
+/// How many commands it took to add the job itself.
+priv fn commands_of(node: FlowNode) -> u64 {
+    let parked = node.children.is_empty() && needs_parking(add_kind(node.job.options), node.job.options)
+    if parked { 2 } else { 1 }
 }
 
 priv fn added_root(job: Job, reply: redis.Value) -> str fails { Error } {
@@ -166,7 +172,7 @@ priv fn added_root(job: Job, reply: redis.Value) -> str fails { Error } {
 priv fn check_children(children: [FlowNode], replies: [Result<redis.Value, redis.ServerError>], mut at: u64) fails { Error } {
     for child in children {
         let reply = slot_reply(replies[at])?
-        at += 1
+        at += commands_of(child)
         // Children of a job that existed already have no parent to go to.
         if reply != .Int(-5) { let _ = added_id(reply)? }
         check_children(child.children, replies, mut at)?

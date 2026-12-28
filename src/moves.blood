@@ -9,6 +9,7 @@ priv struct Claim {
     priv lock_ms: u64 = 30_000
     priv worker_name: str = ""
     priv limiter: RateLimit = RateLimit {}
+    priv group_limits: GroupLimits = GroupLimits {}
     priv metrics_points: u64 = 0
     priv remove_on_complete: Removal = .Inherit
     priv remove_on_fail: Removal = .Inherit
@@ -21,6 +22,8 @@ priv enum Fetched {
     DelayedUntil(u64)
     /// Nothing for this many milliseconds.
     RateLimited(u64)
+    /// Only jobs whose groups may not start any more yet.
+    Held
     Empty
 }
 
@@ -67,15 +70,35 @@ priv fn fetched_from(connection: Connection, keys: Keys, claim: Claim, reply: re
     if next_ms > 0 { .DelayedUntil(next_ms) } else { .Empty }
 }
 
+priv fn take_call(keys: Keys, claim: Claim, now: u64) -> ScriptCall {
+    ScriptCall {
+        script: SCRIPT_MOVE_TO_ACTIVE
+        keys: keys_of(keys, ["wait", "active", "prioritized", "events", "stalled", "limiter", "delayed", "paused", "meta", "pc", "marker"])
+        args: [.Str(key_prefix(keys)), .Uint(now), packed_json(claim_json(claim).finish())]
+    }
+}
+
 /// Takes the next job, locking it with the claim's token.
 priv fn take_job(connection: Connection, keys: Keys, claim: Claim) -> Fetched needs { Redis, std.sys.Clock } fails { Error } {
-    let places = keys_of(keys, ["wait", "active", "prioritized", "events", "stalled", "limiter", "delayed", "paused", "meta", "pc", "marker"])
-    let reply = run_script_checked(connection, SCRIPT_MOVE_TO_ACTIVE, places, [
-        .Str(key_prefix(keys)),
-        .Uint(now_ms()),
-        packed_json(claim_json(claim).finish()),
-    ])?
-    fetched_from(connection, keys, claim, reply)
+    loop {
+        let now = now_ms()
+        let replies = run_scripts(connection, [next_call(keys, claim, "", Wanted {}, now), take_call(keys, claim, now)])?
+        let admission = admission_from(slot_reply(replies[0])?)
+        match fetched_from(connection, keys, claim, slot_reply(replies[1])?) {
+            .Job(job) => if may_run(job, admission.ids)? { return .Job(job) },
+            .RateLimited(left_ms) => return .RateLimited(left_ms),
+            .DelayedUntil(due_ms) => return hold_until(admission, due_ms),
+            .Held | .Empty => return hold_until(admission, 0),
+        }
+    }
+    .Empty
+}
+
+/// Combines when a delayed job is due, or zero, with when a group is.
+priv fn hold_until(admission: Admission, due_ms: u64) -> Fetched {
+    if admission.again_ms > 0 { return .DelayedUntil(if due_ms > 0 { std.num.min(due_ms, admission.again_ms) } else { admission.again_ms }) }
+    if due_ms > 0 { return .DelayedUntil(due_ms) }
+    if admission.has_waiting { .Held } else { .Empty }
 }
 
 /// Adds `reason` to the job's stack traces and packs the fields that record a
@@ -107,9 +130,7 @@ priv fn finish_error(code: i64, id: str) -> Error {
     }
 }
 
-/// Ends the job as `.Completed` with a JSON `outcome` or as `.Failed` with a
-/// reason, and takes the next job in the same round trip if `fetch_next`.
-priv fn finish_job(job: Job, state: JobState, outcome: str, fields: redis.Arg, fetch_next: bool) -> Fetched needs { Redis, std.sys.Clock } fails { Error } {
+priv fn finish_call(job: Job, state: JobState, outcome: str, fields: redis.Arg, fetch_next: bool, now: u64) -> ScriptCall {
     let completed = state is .Completed
     let k = job.keys
     let keys = keys_of(k, ["wait", "active", "prioritized", "events", "stalled", "limiter", "delayed", "paused", "meta", "pc", state.key()])
@@ -123,21 +144,47 @@ priv fn finish_job(job: Job, state: JobState, outcome: str, fields: redis.Arg, f
     options.push("attempts", .from_u64(job.options.attempts))
     let points = job.claim.metrics_points
     options.push("maxMetricsSize", if points > 0 { .from_u64(points) } else { .Str("") })
-    let reply = run_script(job.connection, SCRIPT_MOVE_TO_FINISHED, keys, [
-        text_arg(job.id),
-        .Uint(now_ms()),
-        .Str(if completed { "returnvalue" } else { "failedReason" }),
-        text_arg(outcome),
-        .Str(state.key()),
-        flag_arg(fetch_next),
-        .Str(key_prefix(k)),
-        packed_json(options.finish()),
-        fields.clone(),
-    ])?
+    ScriptCall {
+        script: SCRIPT_MOVE_TO_FINISHED
+        keys
+        args: [
+            text_arg(job.id),
+            .Uint(now),
+            .Str(if completed { "returnvalue" } else { "failedReason" }),
+            text_arg(outcome),
+            .Str(state.key()),
+            flag_arg(fetch_next),
+            .Str(key_prefix(k)),
+            packed_json(options.finish()),
+            fields.clone(),
+        ]
+    }
+}
+
+/// Ends the job as `.Completed` with a JSON `outcome` or as `.Failed` with a
+/// reason, and takes the next job in the same round trip if `fetch_next`.
+priv fn finish_job(job: Job, state: JobState, outcome: str, fields: redis.Arg, fetch_next: bool) -> Fetched needs { Redis, std.sys.Clock } fails { Error } {
+    let now = now_ms()
+    let call = finish_call(job, state, outcome, fields, fetch_next, now)
+    let admitted: Vec<str> = []
+    let reply = if is_grouped(job) {
+        // First, so that the script finds the next job of a group as well.
+        let next = next_call(job.keys, job.claim, job.id, Wanted { count: if fetch_next { 1 } else { 0 } }, now)
+        let replies = run_scripts(job.connection, [next, call])?
+        admitted = admission_from(slot_reply(replies[0])?).ids
+        slot_reply(replies[1])?
+    } else {
+        run_script(job.connection, call.script, call.keys, call.args)?
+    }
     if reply is .Int(code) {
         if code < 0 { fail finish_error(code, job.id) }
     }
-    fetched_from(job.connection, k, job.claim, reply)
+    let fetched = fetched_from(job.connection, job.keys, job.claim, reply)
+    if fetched is .Job(next) {
+        // A failure here concerns the next job, not this one.
+        if !((try may_run(next, admitted)) is .Ok(true)) { return .Empty }
+    }
+    fetched
 }
 
 /// Queues a failed job for its next attempt without a delay.
@@ -145,14 +192,14 @@ priv fn retry_now(job: Job, fields: redis.Arg) needs { Redis, std.sys.Clock } fa
     let keys = keys_of(job.keys, ["active", "wait", "paused"])
     keys.push(job.key())
     keys.append_move(keys_of(job.keys, ["meta", "events", "delayed", "prioritized", "pc", "marker", "stalled"]))
-    let reply = run_script(job.connection, SCRIPT_RETRY_JOB, keys, [
+    let reply = run_leaving(job, SCRIPT_RETRY_JOB, keys, [
         .Str(key_prefix(job.keys)),
         .Uint(now_ms()),
         .Str(if job.options.lifo { "RPUSH" } else { "LPUSH" }),
         text_arg(job.id),
         text_arg(job.claim.token),
         fields.clone(),
-    ])?
+    ], .Some(job.options.lifo))?
     check_reply(reply, job.id, "active")?
 }
 
@@ -161,7 +208,7 @@ priv fn delay_job(job: Job, delay_ms: u64, count_attempt: bool, fields: redis.Ar
     let keys = keys_of(job.keys, ["marker", "active", "prioritized", "delayed"])
     keys.push(job.key())
     keys.append_move(keys_of(job.keys, ["events", "meta", "stalled", "wait", "limiter", "pc"]))
-    let reply = run_script(job.connection, SCRIPT_MOVE_TO_DELAYED, keys, [
+    let reply = run_leaving(job, SCRIPT_MOVE_TO_DELAYED, keys, [
         .Str(key_prefix(job.keys)),
         .Uint(now_ms()),
         text_arg(job.id),
@@ -200,6 +247,6 @@ pub fn Job.move_to_delayed(mut job: Job, delay_ms: u64) needs { Redis, std.sys.C
 /// The processor must then fail with [[Error.Waiting]].
 pub fn Job.move_to_wait(job: Job) needs { Redis } fails { Error } {
     let keys = keys_of(job.keys, ["active", "wait", "stalled", "paused", "meta", "limiter", "prioritized", "marker", "events"])
-    let reply = run_script(job.connection, SCRIPT_MOVE_JOB_FROM_ACTIVE_TO_WAIT, keys, [text_arg(job.id), text_arg(job.claim.token), .Str(job.key())])?
+    let reply = run_leaving(job, SCRIPT_MOVE_JOB_FROM_ACTIVE_TO_WAIT, keys, [text_arg(job.id), text_arg(job.claim.token), .Str(job.key())], .Some(true))?
     check_reply(reply, job.id, "active")?
 }

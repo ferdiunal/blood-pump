@@ -94,6 +94,13 @@ priv fn options_json(options: JobOptions) -> std.json.Value {
     if !options.deduplication.id.is_empty() {
         out.push("de", deduplication_json(options.deduplication))
     }
+    if !options.group.id.is_empty() {
+        let group = std.json.object()
+        group.push("id", json_str(options.group.id))
+        push_number(mut group, "priority", options.group.priority)
+        push_number(mut group, "maxSize", options.group.max_size)
+        out.push("group", group.finish())
+    }
     push_text(mut out, "jobId", options.job_id)
     push_number(mut out, "kl", options.keep_logs)
     push_number(mut out, "timestamp", options.timestamp_ms)
@@ -195,6 +202,10 @@ priv fn options_from_json(value: std.json.Value) -> JobOptions {
         .Some(found) => Parent { queue: text_at(found, "queue"), id: text_at(found, "id") },
         .None => Parent {},
     }
+    let group = match value.get_view("group") {
+        .Some(found) => Group { id: text_at(found, "id"), priority: number_at(found, "priority"), max_size: number_at(found, "maxSize") },
+        .None => Group {},
+    }
     JobOptions {
         delay_ms: number_at(value, "delay")
         priority: number_at(value, "priority")
@@ -210,6 +221,7 @@ priv fn options_from_json(value: std.json.Value) -> JobOptions {
         parent
         on_failure: child_failure_at(value)
         deduplication: deduplication_at(value)
+        group
         size_limit: number_at(value, "sizeLimit")
         repeat: repeat_at(value)
         repeat_job_key: text_at(value, "repeatJobKey")

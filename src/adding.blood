@@ -95,6 +95,13 @@ priv fn add_args(keys: Keys, job: NewJob, defer_parent: bool = false) -> Vec<red
     [pack_new_job(keys, job, defer_parent), text_arg(job.data), packed_options(job.options)]
 }
 
+/// The commands that add a job: one, or two if it [[needs_parking]].
+priv fn add_calls(keys: Keys, job: NewJob, kind: AddKind, defer_parent: bool = false) -> Vec<ScriptCall> {
+    let calls: Vec<ScriptCall> = [ScriptCall { script: add_script(kind), keys: add_keys(keys, kind), args: add_args(keys, job, defer_parent) }]
+    if needs_parking(kind, job.options) { calls.push(park_call(keys, job.options, job.timestamp_ms)) }
+    calls
+}
+
 /// The id a script gave the job, or its error.
 priv fn added_id(reply: redis.Value) -> str fails { Error } {
     if reply is .Int(code) {

@@ -31,6 +31,7 @@ pub struct JobOptions {
     pub parent: Parent = Parent {}
     pub on_failure: ChildFailure = .Block
     pub deduplication: Deduplication = Deduplication {}
+    pub group: Group = Group {}
     /// Refuse the job when its encoded data has more bytes than this.
     pub size_limit: u64 = 0
     /// Set on jobs made by a scheduler.
@@ -63,6 +64,34 @@ pub struct Deduplication {
     /// Remember the newest data while the existing job is active, and add one
     /// more job with it afterwards.
     pub keep_last_if_active: bool = false
+}
+
+/// Makes a job wait in a group. Groups take turns, so that one with many jobs
+/// does not hold up the others. Jobs without a group go before all of them.
+///
+/// This is not part of BullMQ: only this library's workers run such jobs.
+@derive(Eq, Show)
+pub struct Group {
+    pub id: str = ""
+    /// The order within the group, like [[JobOptions.priority]], which cannot
+    /// be used along with a group.
+    pub priority: u64 = 0
+    /// Fail with [[Error.GroupFull]] when this many jobs of the group are
+    /// waiting already, or zero for no limit. Only for [[Queue.add]], and not
+    /// for delayed or child jobs.
+    pub max_size: u64 = 0
+}
+
+/// How much of each group may run. All workers of a queue should agree, and
+/// [[Queue.set_group_concurrency]] and [[Queue.set_group_rate_limit]] take
+/// precedence.
+@derive(Copy, Eq, Show)
+pub struct GroupLimits {
+    /// Most jobs of a group to run at once, across all workers. Zero is no
+    /// limit.
+    pub concurrency: u64 = 0
+    /// Most jobs of a group to start per period, across all workers.
+    pub rate_limit: RateLimit = RateLimit {}
 }
 
 /// The schedule a repeated job came from.
@@ -124,5 +153,21 @@ priv fn check_job(name: str, data: str, options: JobOptions) fails { Error } {
     }
     if options.parent.id.is_empty() != options.parent.queue.is_empty() {
         fail .InvalidConfig("Parent needs both a queue and an id")
+    }
+    check_group(options)?
+}
+
+priv fn check_group(options: JobOptions) fails { Error } {
+    let group = options.group
+    if group.id.is_empty() {
+        if group != (Group {}) { fail .InvalidConfig("Group id must be provided") }
+        return
+    }
+    if options.priority > 0 { fail .InvalidConfig("Jobs in a group take their priority from Group.priority") }
+    if group.priority > MAX_PRIORITY {
+        fail .InvalidConfig("Priority should be between 0 and $MAX_PRIORITY")
+    }
+    if group.max_size > 0 && (options.delay_ms > 0 || !options.parent.id.is_empty()) {
+        fail .InvalidConfig("Group.max_size cannot be used for delayed or child jobs")
     }
 }

@@ -1,0 +1,267 @@
+namespace bullmq
+
+priv fn add_grouped(queue: Queue, group: str, name: str, count: u64 = 1) needs { Redis, std.sys.Clock } fails { Error } {
+    for _ in 0..count { let _ = queue.add(name, 0u64, group: Group { id: group.clone() })? }
+}
+
+/// The names of the jobs in the order in which they complete.
+priv fn completion_order(worker: Worker, count: u64) -> Vec<str> needs { Redis, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+    completed_names(run_until(worker, count) { mut job, _ => .Ok(json(job.name)) })
+}
+
+priv fn completed_names(events: [WorkerEvent]) -> Vec<str> {
+    let names: Vec<str> = []
+    for event in events {
+        if event is .Completed { value, .. } { names.push(value.as_str() ?? "") }
+    }
+    names
+}
+
+test "groups take turns, after jobs without a group" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        for name in ["a1", "a2", "a3"] { add_grouped(queue, "a", name)? }
+        add_grouped(queue, "b", "b1")?
+        for name in ["c1", "c2"] { add_grouped(queue, "c", name)? }
+        let _ = queue.add("free", 0u64)?
+        assert queue.grouped_count()? == 6 && queue.counts()? == JobCounts { waiting: 1 }
+        assert queue.job_state("1")? is .Waiting
+        let worker = test_worker(queue)?
+        defer worker.close()
+        assert completion_order(worker, 7) == ["free", "a1", "b1", "c1", "a2", "c2", "a3"].to_vec()
+        assert queue.groups()?.is_empty() && queue.counts()? == JobCounts { completed: 7 }
+    }
+}
+
+test "priorities and lifo apply within a group" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        for (name, priority) in [("low", 9u64), ("high", 1u64), ("none", 0u64), ("high2", 1u64)] {
+            let _ = queue.add(name, 0u64, group: Group { id: "a", priority })?
+        }
+        let _ = queue.add("last", 0u64, group: Group { id: "a" }, lifo: true)?
+        assert [job.name.clone() for job in queue.group_jobs("a")?] == ["last", "none", "high", "high2", "low"].to_vec()
+        assert [job.name.clone() for job in queue.group_jobs("a", 1, 2)?] == ["none", "high"].to_vec()
+        let counts = queue.group_counts_by_priority("a", [0, 1, 5])?
+        assert counts.lookup(0) == .Some(2) && counts.lookup(1) == .Some(2) && counts.lookup(5) == .Some(0)
+        let worker = test_worker(queue)?
+        defer worker.close()
+        assert completion_order(worker, 5) == ["last", "none", "high", "high2", "low"].to_vec()
+    }
+}
+
+test "a group never exceeds its concurrency" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        queue.set_group_concurrency("vip", 3)?
+        assert queue.group_concurrency("vip")? == .Some(3) && queue.group_concurrency("a")? == .None
+        add_grouped(queue, "a", "a", 6)?
+        add_grouped(queue, "vip", "vip", 9)?
+        let worker = test_worker(queue, concurrency: 8, group: GroupLimits { concurrency: 1 })?
+        defer worker.close()
+        let running = std.sync.Mutex.new<Vec<str>>([])
+        let most = std.sync.Mutex.new<Vec<u64>>([0, 0])
+        let _ = run_until(worker, 15) { mut job, _ =>
+            running.with { mut names => names.push(job.name.clone()) }
+            let _ = std.tasks.sleep(std.time.millis(10)) ?? ()
+            let (a, vip): (u64, u64) = running.with { mut names =>
+                let a: u64 = 0
+                for name in names { if name == "a" { a += 1 } }
+                let total = names.len()
+                if names.find_index({ name => name == job.name }) is .Some(i) { let _ = names.try_remove(i) }
+                (a, total - a)
+            }
+            most.with { mut most =>
+                most[0] = std.num.max(most[0], a)
+                most[1] = std.num.max(most[1], vip)
+            }
+            .Ok(.Null)
+        }
+        let highest = std.sync.Mutex.into_inner(move most)
+        let _ = std.sync.Mutex.into_inner(move running)
+        assert highest == [1u64, 3].to_vec()
+        assert queue.counts()? == JobCounts { completed: 15 } && queue.groups()?.is_empty()
+    }
+}
+
+test "each group has its own rate limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        queue.set_group_rate_limit("b", RateLimit { max: 5, duration_ms: 1000 })?
+        assert queue.group_rate_limit("b")? == .Some(RateLimit { max: 5, duration_ms: 1000 })
+        add_grouped(queue, "a", "a", 3)?
+        add_grouped(queue, "b", "b", 4)?
+        let worker = test_worker(queue, group: GroupLimits { rate_limit: RateLimit { max: 1, duration_ms: 150 } })?
+        defer worker.close()
+        let started = now_ms()
+        let order = completion_order(worker, 7)
+        assert order == ["a", "b", "b", "b", "b", "a", "a"].to_vec()
+        assert now_ms() - started >= 300 && now_ms() - started < 3000
+    }
+}
+
+test "a processor can rate limit its group" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        for name in ["a1", "a2"] { add_grouped(queue, "a", name)? }
+        add_grouped(queue, "b", "b1")?
+        let worker = test_worker(queue)?
+        defer worker.close()
+        let limited = std.sync.Atomic.new(false)
+        let events = run_until(worker, 3) { mut job, _ =>
+            if !limited.swap(true, .SeqCst) { return .Err(.GroupRateLimited { delay_ms: 200 }) }
+            if job.name == "b1" {
+                let ttl = (try queue.group_rate_limit_ttl("a", 1)).unwrap_or(0)
+                let group = try queue.group("a")
+                if ttl == 0 || !(group is .Ok(GroupInfo { status: .RateLimited, waiting: 2, .. })) { return .Err(.Failed("not limited")) }
+            }
+            .Ok(json(job.name))
+        }
+        assert completed_names(events) == ["b1", "a1", "a2"].to_vec()
+        let job = read_job(queue, "1")?
+        assert job.attempts_made == 1 && job.attempts_started == 1
+    }
+}
+
+test "a paused group is left out until resumed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        assert queue.pause_group("a")? && !queue.pause_group("a")?
+        add_grouped(queue, "a", "a1")?
+        add_grouped(queue, "b", "b1")?
+        let info = queue.group("a")?
+        assert info.status is .Paused && info.waiting == 1 && info.active == 0
+        let worker = test_worker(queue)?
+        defer worker.close()
+        scope {
+            let run: std.tasks.Task<(), Error> = fork { worker.run() { mut job, _ => .Ok(json(job.name)) }? }
+            let first = collect_events(worker, 1)
+            let _ = std.tasks.sleep(std.time.millis(50)) ?? ()
+            assert (try queue.grouped_count()) is .Ok(1)
+            let started = now_ms()
+            assert (try queue.resume_group("a")) is .Ok(true) && (try queue.resume_group("a")) is .Ok(false)
+            let second = collect_events(worker, 1)
+            assert now_ms() - started < 2000
+            assert first[0] is .Completed { id: "2", .. } && second[0] is .Completed { id: "1", .. }
+            worker.stop()
+            assert run.join().is_ok()
+        }
+    }
+}
+
+test "a full group refuses jobs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let group = Group { id: "a", max_size: 2 }
+        for _ in 0..2 { let _ = queue.add("a", 0u64, group: group.clone())? }
+        assert (try queue.add("a", 0u64, group: group.clone(), deduplication: Deduplication { id: "d" })) is .Err(.GroupFull("a"))
+        assert queue.grouped_count()? == 2 && queue.counts()? == JobCounts {} && queue.job("3")? is .None
+        assert queue.deduplication_job_id("d")? is .None
+        // Adding the same job again is no new job.
+        let twin = queue.add("a", 0u64, group: Group { id: "b" }, job_id: "x")?
+        assert queue.add("a", 0u64, group: Group { id: "b", max_size: 1 }, job_id: "x")?.id == twin.id
+        assert queue.group("b")?.waiting == 1
+        for options in [
+            JobOptions { group: group.clone(), delay_ms: 5 }
+            JobOptions { group: group.clone(), priority: 1 }
+            JobOptions { group: Group { priority: 1 } }
+            JobOptions { group: Group { id: "a", priority: MAX_PRIORITY + 1 } }
+        ] {
+            assert (try queue.add("a", 0u64, options)) is .Err(.InvalidConfig(_))
+        }
+        assert (try queue.add_bulk([BulkJob { name: "a", options: JobOptions { group: group.clone() } }])) is .Err(.InvalidConfig(_))
+    }
+}
+
+test "delayed and retried jobs return to their group" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let _ = queue.add("late", 0u64, group: Group { id: "a" }, delay_ms: 30)?
+        let _ = queue.add("flaky", 0u64, group: Group { id: "a" }, attempts: 3, backoff: .Fixed(20))?
+        let _ = queue.add("quick", 0u64, group: Group { id: "a" }, attempts: 2)?
+        let worker = test_worker(queue, concurrency: 4, group: GroupLimits { concurrency: 1 })?
+        defer worker.close()
+        let running = std.sync.Atomic.new(0u64)
+        let overlapped = std.sync.Atomic.new(false)
+        let _ = run_until(worker, 6) { mut job, _ =>
+            if running.fetch_add(1, .SeqCst) > 0 { overlapped.store(true, .SeqCst) }
+            let _ = std.tasks.sleep(std.time.millis(5)) ?? ()
+            let _ = running.fetch_sub(1, .SeqCst)
+            if job.attempts_made + 1 < job.options.attempts { return .Err(.Failed("again")) }
+            .Ok(.Null)
+        }
+        assert !overlapped.load(.SeqCst)
+        assert queue.counts()? == JobCounts { completed: 3 } && queue.groups()?.is_empty()
+        assert read_job(queue, "2")?.attempts_started == 3
+    }
+}
+
+test "removing, draining and obliterating reach grouped jobs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        add_grouped(queue, "a", "a", 3)?
+        add_grouped(queue, "b", "b")?
+        assert queue.remove("4")? && queue.remove("1")? && queue.job("1")? is .None
+        assert queue.grouped_count()? == 2 && queue.groups()?.len() == 1
+        assert queue.pause_group("a")?
+        queue.drain()?
+        assert queue.grouped_count()? == 0 && queue.job("2")? is .None && queue.job("3")? is .None
+        assert queue.group("a")?.status is .Paused
+    }
+}
+
+test "jobs can be grouped in bulk and in flows" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let flows = test_flows()?
+        defer flows.close()
+        let jobs = queue.add_bulk([BulkJob { name: "n$i", options: JobOptions { group: Group { id: if i % 2 == 0 { "" } else { "g" } } } } for i in 0..4u64])?
+        assert [job.id.clone() for job in jobs] == ["1", "2", "3", "4"].to_vec()
+        assert queue.grouped_count()? == 2 && queue.counts()? == JobCounts { waiting: 2 }
+        let grouped = JobOptions { group: Group { id: "f" } }
+        let flow = flows.add(FlowJob { name: "parent", queue: queue.name.clone(), options: grouped.clone(), children: [
+            FlowJob { name: "c1", queue: queue.name.clone(), options: grouped.clone() }
+            FlowJob { name: "c2", queue: queue.name.clone() }
+            FlowJob { name: "c3", queue: queue.name.clone(), options: grouped.clone() }
+        ] })?
+        assert flow.children.len() == 3 && queue.group("f")?.waiting == 2
+        let worker = test_worker(queue, concurrency: 2, group: GroupLimits { concurrency: 1 })?
+        defer worker.close()
+        let events = run_until(worker, 8) { mut job, _ => .Ok(json(job.name)) }
+        assert events.any({ event => event is .Completed { value: .Str("parent"), .. } })
+        assert queue.counts()? == JobCounts { completed: 8 } && queue.groups()?.is_empty()
+    }
+}
+
+test "jobs lost by their worker or taken away do not block their group" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        add_grouped(queue, "a", "a", 3)?
+        let limits = GroupLimits { concurrency: 2 }
+        let lost = test_worker(queue, lock_ms: 20, group: limits)?
+        let first = try lost.next_job()
+        let second = try lost.next_job()
+        lost.close()
+        assert first is .Ok(.Some(_)) && second is .Ok(.Some(_)) && queue.group("a")?.active == 2
+        // As if a client without groups had removed it.
+        let active = queue.keys.key("active")
+        assert Redis.run(queue.connection, active.clone(), [.Str("LREM"), .Str(active), .Str("1"), .Str("2")])? == .Int(1)
+        let worker = test_worker(queue, stalled_interval_ms: 40, group: limits)?
+        defer worker.close()
+        let events = run_until(worker, 2) { mut _job, _ => .Ok(.Null) }
+        assert events.any({ event => event is .Completed { id: "1", .. } })
+        assert events.any({ event => event is .Completed { id: "3", .. } })
+        assert queue.counts()? == JobCounts { completed: 2 } && queue.groups()?.is_empty()
+    }
+}

@@ -64,8 +64,15 @@ pub fn Queue.close(queue: Queue) needs { Redis } { Redis.close(queue.connection)
 pub fn Queue.add<T: std.Json>(queue: Queue, name: str, data: T, options: JobOptions = JobOptions {}) -> Job needs { Redis, std.sys.Clock } fails { Error } {
     let job = new_job(queue, name, std.json.encode(data), options)?
     let kind = add_kind(job.options)
-    let reply = run_script(queue.connection, add_script(kind), add_keys(queue.keys, kind), add_args(queue.keys, job))?
-    added_job(queue.connection, queue.keys, added_id(reply)?, job)
+    let calls = add_calls(queue.keys, job, kind)
+    if calls.len() == 1 {
+        let reply = run_script(queue.connection, calls[0].script, calls[0].keys, calls[0].args.clone())?
+        return added_job(queue.connection, queue.keys, added_id(reply)?, job)
+    }
+    let replies = run_scripts(queue.connection, calls)?
+    let id = added_id(slot_reply(replies[0])?)?
+    check_parked(slot_reply(replies[1])?, job.options)?
+    added_job(queue.connection, queue.keys, id, job)
 }
 
 priv fn new_job(queue: Queue, name: str, data: str, options: JobOptions) -> NewJob needs { std.sys.Clock } fails { Error } {
@@ -84,21 +91,20 @@ priv fn new_job(queue: Queue, name: str, data: str, options: JobOptions) -> NewJ
 pub fn Queue.add_bulk(queue: Queue, jobs: [BulkJob]) -> Vec<Job> needs { Redis, std.sys.Clock } fails { Error } {
     if jobs.is_empty() { return [] }
     let added: Vec<NewJob> = []
-    let commands: Vec<Vec<redis.Arg>> = []
-    let scripts: Vec<Script> = []
+    let calls: Vec<ScriptCall> = []
+    // Where in the replies the ids are.
+    let places: Vec<u64> = []
     for job in jobs {
         let new = new_job(queue, job.name, job.data.encode(), job.options)?
-        let script = add_script(add_kind(new.options))
-        commands.push(script_command(script, add_keys(queue.keys, add_kind(new.options)), add_args(queue.keys, new)))
-        if !scripts.any({ known => known.sha == script.sha }) { scripts.push(script) }
+        if new.options.group.max_size > 0 { fail .InvalidConfig("Group.max_size is not supported in bulk") }
+        places.push(calls.len())
+        calls.append_move(add_calls(queue.keys, new, add_kind(new.options)))
         added.push(new)
     }
-    let key = queue.keys.key("meta")
-    load_scripts(queue.connection, key, scripts)?
-    let replies = Redis.run_all(queue.connection, key, commands, true)?
+    let replies = run_scripts(queue.connection, calls)?
     let result: Vec<Job> = []
     for i in 0..added.len() {
-        result.push(added_job(queue.connection, queue.keys, added_id(slot_reply(replies[i])?)?, added[i]))
+        result.push(added_job(queue.connection, queue.keys, added_id(slot_reply(replies[places[i]])?)?, added[i]))
     }
     result
 }
@@ -187,7 +193,8 @@ pub fn Queue.job_ids(queue: Queue, states: [JobState], range: Range = Range {}) 
     ids
 }
 
-/// How many jobs are in each state.
+/// How many jobs are in each state. Those waiting in a [[Group]] are not
+/// included; see [[Queue.grouped_count]].
 pub fn Queue.counts(queue: Queue) -> JobCounts needs { Redis } fails { Error } {
     let args: Vec<redis.Arg> = [.Str(state.key()) for state in LISTED_STATES]
     let reply = reply_items(run_script(queue.connection, SCRIPT_GET_COUNTS, [key_prefix(queue.keys)], args)?)
@@ -453,10 +460,14 @@ pub struct DrainOptions {
     pub delayed: bool = false
 }
 
-/// Removes all waiting jobs.
+/// Removes all waiting jobs, including those in groups.
 pub fn Queue.drain(queue: Queue, options: DrainOptions = DrainOptions {}) needs { Redis } fails { Error } {
     let keys = keys_of(queue.keys, ["wait", "paused", "delayed", "prioritized", "repeat"])
-    let _ = run_script(queue.connection, SCRIPT_DRAIN, keys, [.Str(key_prefix(queue.keys)), flag_arg(options.delayed)])?
+    let replies = run_scripts(queue.connection, [
+        group_call(queue.keys, "flatten", []),
+        ScriptCall { script: SCRIPT_DRAIN, keys, args: [.Str(key_prefix(queue.keys)), flag_arg(options.delayed)] },
+    ])?
+    for reply in replies { let _ = slot_reply(reply)? }
 }
 
 @derive(Copy)
@@ -576,6 +587,7 @@ pub struct ObliterateOptions {
 /// Pauses the queue and deletes it with everything in it.
 pub fn Queue.obliterate(queue: Queue, options: ObliterateOptions = ObliterateOptions {}) needs { Redis } fails { Error } {
     queue.pause()?
+    let _ = run_group_call(queue.connection, queue.keys, "flatten", [])?
     let keys = [queue.keys.key("meta"), key_prefix(queue.keys)]
     loop {
         let code = reply_i64(run_script(queue.connection, SCRIPT_OBLITERATE, keys, [.Uint(options.batch), flag_arg(options.force)])?) ?? 0
@@ -583,4 +595,5 @@ pub fn Queue.obliterate(queue: Queue, options: ObliterateOptions = ObliterateOpt
         if code < 0 { fail .Script { code, message: "Cannot obliterate a queue that is not paused" } }
         if code == 0 { break }
     }
+    let _ = run_group_call(queue.connection, queue.keys, "clear", [])?
 }

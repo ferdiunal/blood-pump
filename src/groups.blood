@@ -1,0 +1,260 @@
+/// Groups of jobs that take turns; see [[Group]].
+namespace bullmq
+
+@derive(Copy, Eq, Show)
+pub enum GroupStatus {
+    /// Nothing is waiting.
+    Idle
+    Waiting
+    /// As many of its jobs are running as may.
+    Maxed
+    RateLimited
+    /// Has too few jobs for [[BatchOptions.min_size]].
+    Gathering
+    Paused
+}
+
+/// A group with jobs that are waiting or running, or one that is paused.
+@derive(Eq, Show)
+pub struct GroupInfo {
+    pub id: str
+    pub status: GroupStatus
+    pub waiting: u64
+    pub active: u64
+}
+
+priv fn group_call(keys: Keys, operation: str, move args: Vec<redis.Arg>) -> ScriptCall {
+    let all: Vec<redis.Arg> = [text_arg(operation)]
+    all.append_move(move args)
+    ScriptCall { script: SCRIPT_GROUPS, keys: [key_prefix(keys)], args: all }
+}
+
+priv fn run_group_call(connection: Connection, keys: Keys, operation: str, move args: Vec<redis.Arg>) -> redis.Value needs { Redis } fails { Error } {
+    let call = group_call(keys, operation, move args)
+    run_script(connection, call.script, call.keys, call.args)?
+}
+
+priv fn is_grouped(job: Job) -> bool { !job.options.group.id.is_empty() }
+
+/// Whether the script for `kind` leaves the job in the wait list, although it
+/// belongs in its group.
+priv fn needs_parking(kind: AddKind, options: JobOptions) -> bool { kind == .Standard && !options.group.id.is_empty() }
+
+/// Moves the job that the script before has put in the wait list to its group.
+priv fn park_call(keys: Keys, options: JobOptions, timestamp_ms: u64) -> ScriptCall {
+    group_call(keys, "park", [flag_arg(options.lifo), .Uint(options.group.max_size), .Uint(timestamp_ms)])
+}
+
+priv fn check_parked(reply: redis.Value, options: JobOptions) fails { Error } {
+    if reply == .Int(-100) { fail .GroupFull(options.group.id.clone()) }
+}
+
+/// What a worker wants when it asks for jobs.
+@derive(Copy)
+priv struct Wanted {
+    priv count: u64 = 1
+    /// Take grouped jobs from one group only.
+    priv single_group: bool = false
+    priv min_size: u64 = 0
+    priv timeout_ms: u64 = 0
+    /// Take what there is, even if it is less than `min_size`.
+    priv overdue: bool = false
+}
+
+/// The answer to `next`: which jobs of groups may start.
+priv struct Admission {
+    priv ids: Vec<str> = []
+    /// When to ask again, in Unix milliseconds, or zero if unknown.
+    priv again_ms: u64 = 0
+    /// Whether groups have jobs that may not start yet.
+    priv has_waiting: bool = false
+    /// How many jobs without a group could start.
+    priv ready: u64 = 0
+    /// Whether those are too few.
+    priv is_short: bool = false
+}
+
+/// Makes jobs of groups available for the commands after it, giving up the
+/// place of `finished` before if there is one.
+priv fn next_call(keys: Keys, claim: Claim, finished: str, wanted: Wanted, now: u64) -> ScriptCall {
+    let limits = claim.group_limits
+    group_call(keys, "next", [
+        text_arg(finished),
+        text_arg(claim.token),
+        .Uint(wanted.count),
+        .Uint(now),
+        .Uint(limits.concurrency),
+        .Uint(limits.rate_limit.max),
+        .Uint(limits.rate_limit.duration_ms),
+        .Uint(claim.limiter.max),
+        flag_arg(wanted.single_group),
+        .Uint(wanted.min_size),
+        .Uint(wanted.timeout_ms),
+        flag_arg(wanted.overdue),
+    ])
+}
+
+priv fn admission_from(reply: redis.Value) -> Admission {
+    let .Array(parts) = reply else { return Admission {} }
+    if parts.len() < 5 { return Admission {} }
+    Admission {
+        ids: reply_texts(parts[0])
+        again_ms: reply_u64(parts[1])
+        has_waiting: parts[2] == .Int(1)
+        ready: reply_u64(parts[3])
+        is_short: parts[4] == .Int(1)
+    }
+}
+
+/// Sends a job just taken back to its group, unless `admitted` or an earlier
+/// admission lets it run. Returns whether it may.
+///
+/// Such jobs come from BullMQ's scripts, which put delayed, retried and stalled
+/// ones in the wait list.
+priv fn may_run(job: Job, admitted: [str]) -> bool needs { Redis, std.sys.Clock } fails { Error } {
+    if !is_grouped(job) || admitted.any({ id => id == job.id }) { return true }
+    // Otherwise it has been lost to someone else.
+    send_back(job, 0, false)? == .Int(0)
+}
+
+/// Returns an active job to the front of its group, whose rate limit
+/// `limit_ms` starts. Without `force`, jobs that were admitted stay.
+priv fn send_back(job: Job, limit_ms: u64, force: bool) -> redis.Value needs { Redis, std.sys.Clock } fails { Error } {
+    run_group_call(job.connection, job.keys, "return", [
+        text_arg(job.id),
+        text_arg(job.claim.token),
+        .Uint(limit_ms),
+        .Uint(now_ms()),
+        flag_arg(force),
+        flag_arg(job.claim.limiter.max > 0),
+    ])?
+}
+
+/// Runs a script that takes `job` out of the active state, and gives up its
+/// place in its group if it did. `back` says that it returns to waiting, and
+/// whether at the front.
+priv fn run_leaving(job: Job, script: Script, move keys: Vec<str>, move args: Vec<redis.Arg>, back: Option<bool> = .None) -> redis.Value needs { Redis } fails { Error } {
+    if !is_grouped(job) { return run_script(job.connection, script, keys, args)? }
+    let calls: Vec<ScriptCall> = [ScriptCall { script: script.clone(), keys, args }, group_call(job.keys, "left", [text_arg(job.id)])]
+    if back is .Some(first) { calls.push(group_call(job.keys, "park", [flag_arg(first), .Uint(0), .Uint(0)])) }
+    slot_reply(run_scripts(job.connection, calls)?[0])?
+}
+
+/// Stops workers from taking jobs of a group, which may still be empty.
+/// Returns `false` if it is paused already.
+pub fn Queue.pause_group(queue: Queue, id: str) -> bool needs { Redis } fails { Error } {
+    run_group_call(queue.connection, queue.keys, "pause", [text_arg(id)])? == .Int(1)
+}
+
+/// Returns `false` if the group is not paused.
+pub fn Queue.resume_group(queue: Queue, id: str) -> bool needs { Redis } fails { Error } {
+    run_group_call(queue.connection, queue.keys, "resume", [text_arg(id)])? == .Int(1)
+}
+
+/// Overrides [[GroupLimits.concurrency]] for one group, until
+/// [[Queue.remove_group_concurrency]].
+pub fn Queue.set_group_concurrency(queue: Queue, id: str, concurrency: u64) needs { Redis } fails { Error } {
+    if concurrency == 0 { fail .InvalidConfig("Group concurrency must be at least 1") }
+    set_for_group(queue, "concurrency", id, "$concurrency")?
+}
+
+pub fn Queue.remove_group_concurrency(queue: Queue, id: str) needs { Redis } fails { Error } { set_for_group(queue, "concurrency", id, "")? }
+
+pub fn Queue.group_concurrency(queue: Queue, id: str) -> Option<u64> needs { Redis } fails { Error } {
+    (try std.num.parse_u64(group_setting(queue, "concurrency", id)?)).ok()
+}
+
+/// Overrides [[GroupLimits.rate_limit]] for one group, until
+/// [[Queue.remove_group_rate_limit]].
+pub fn Queue.set_group_rate_limit(queue: Queue, id: str, limit: RateLimit) needs { Redis } fails { Error } {
+    if limit.max == 0 || limit.duration_ms == 0 { fail .InvalidConfig("Group rate limit needs both max and duration_ms") }
+    set_for_group(queue, "limits", id, "${limit.max}:${limit.duration_ms}")?
+}
+
+pub fn Queue.remove_group_rate_limit(queue: Queue, id: str) needs { Redis } fails { Error } { set_for_group(queue, "limits", id, "")? }
+
+pub fn Queue.group_rate_limit(queue: Queue, id: str) -> Option<RateLimit> needs { Redis } fails { Error } {
+    let text = group_setting(queue, "limits", id)?
+    let colon = text.find(":") ?? return .None
+    .Some(RateLimit {
+        max: std.num.parse_u64(text[0..colon]) ?? 0
+        duration_ms: std.num.parse_u64(text[colon + 1..text.len()]) ?? 0
+    })
+}
+
+priv fn set_for_group(queue: Queue, setting: str, id: str, value: str) needs { Redis } fails { Error } {
+    let _ = run_group_call(queue.connection, queue.keys, "set", [text_arg(setting), text_arg(id), text_arg(value)])?
+}
+
+priv fn group_setting(queue: Queue, setting: str, id: str) -> str needs { Redis } fails { Error } {
+    let key = queue.keys.key("blood:$setting")
+    reply_text(Redis.run(queue.connection, key, [.Str("HGET"), text_arg(key), text_arg(id)])?) ?? ""
+}
+
+/// Keeps all workers from taking jobs of a group for this long. A processor
+/// can return [[Error.GroupRateLimited]] instead, which also puts its own job
+/// back.
+pub fn Queue.rate_limit_group(queue: Queue, id: str, duration_ms: u64) needs { Redis, std.sys.Clock } fails { Error } {
+    if duration_ms == 0 { return }
+    let _ = run_group_call(queue.connection, queue.keys, "limit", [text_arg(id), .Uint(duration_ms), .Uint(now_ms())])?
+}
+
+/// Milliseconds until the group may start jobs again if its limit is `max` per
+/// period, or zero if it may right now.
+pub fn Queue.group_rate_limit_ttl(queue: Queue, id: str, max: u64) -> u64 needs { Redis } fails { Error } {
+    reply_u64(run_group_call(queue.connection, queue.keys, "ttl", [text_arg(id), .Uint(max)])?)
+}
+
+/// All groups that have jobs waiting or running, or are paused.
+pub fn Queue.groups(queue: Queue) -> Vec<GroupInfo> needs { Redis } fails { Error } {
+    [group_from(entry) for entry in reply_items(run_group_call(queue.connection, queue.keys, "list", [])?)]
+}
+
+pub fn Queue.group(queue: Queue, id: str) -> GroupInfo needs { Redis } fails { Error } {
+    group_from(run_group_call(queue.connection, queue.keys, "describe", [text_arg(id)])?)
+}
+
+priv fn group_from(entry: redis.Value) -> GroupInfo {
+    let parts = reply_items(entry.clone())
+    if parts.len() < 4 { return GroupInfo { id: "", status: .Idle, waiting: 0, active: 0 } }
+    let status: GroupStatus = match reply_text(parts[1]) ?? "" {
+        "waiting" => .Waiting,
+        "maxed" => .Maxed,
+        "limited" => .RateLimited,
+        "gathering" => .Gathering,
+        "paused" => .Paused,
+        _ => .Idle,
+    }
+    GroupInfo { id: reply_text(parts[0]) ?? "", status, waiting: reply_u64(parts[2]), active: reply_u64(parts[3]) }
+}
+
+/// How many jobs are waiting in groups, which [[Queue.counts]] leaves out.
+pub fn Queue.grouped_count(queue: Queue) -> u64 needs { Redis } fails { Error } {
+    let total: u64 = 0
+    for group in queue.groups()? { total += group.waiting }
+    total
+}
+
+/// The jobs waiting in a group, the next one first.
+pub fn Queue.group_jobs(queue: Queue, id: str, first: i64 = 0, last: i64 = -1) -> Vec<Job> needs { Redis } fails { Error } {
+    let ids = reply_texts(run_group_call(queue.connection, queue.keys, "jobs", [text_arg(id), .Int(first), .Int(last)])?)
+    if ids.is_empty() { return [] }
+    let commands: Vec<Vec<redis.Arg>> = [[.Str("HGETALL"), .Str(queue.keys.job(job))] for job in ids]
+    let replies = Redis.run_all(queue.connection, queue.keys.job(ids[0]), commands, false)?
+    let jobs: Vec<Job> = []
+    for i in 0..ids.len() {
+        let fields = reply_hash(slot_reply(replies[i])?)
+        if !fields.is_empty() { jobs.push(job_from_hash(queue.connection, queue.keys, ids[i], fields)) }
+    }
+    jobs
+}
+
+/// How many jobs waiting in a group have each of `priorities`.
+pub fn Queue.group_counts_by_priority(queue: Queue, id: str, priorities: [u64]) -> Map<u64, u64> needs { Redis } fails { Error } {
+    let args: Vec<redis.Arg> = [text_arg(id)]
+    for priority in priorities { args.push(.Uint(priority)) }
+    let reply = reply_items(run_group_call(queue.connection, queue.keys, "priorities", args)?)
+    let counts: Map<u64, u64> = Map.new()
+    for i in 0..std.num.min(reply.len(), priorities.len()) { counts.insert(priorities[i], reply_u64(reply[i])) }
+    counts
+}

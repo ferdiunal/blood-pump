@@ -20,6 +20,11 @@ pub enum Error {
     /// Returned by a processor, puts its job back and stops this worker, and
     /// all that have a [[WorkerOptions.limiter]], from taking jobs meanwhile.
     RateLimited { delay_ms: u64 }
+    /// Returned by a processor, puts its job back and stops all workers from
+    /// taking jobs of the same group meanwhile.
+    GroupRateLimited { delay_ms: u64 }
+    /// The group has reached [[Group.max_size]].
+    GroupFull(str)
     InvalidConfig(str)
     WorkerClosed
     ConnectionClosed
@@ -98,6 +103,8 @@ impl std.Show for Error {
             .JobLockMissing(id) => s.push("job $id lock does not exist"),
             .JobNotInState { id, state } => s.push("job $id is not in state $state"),
             .RateLimited { delay_ms } => s.push("rate limited (wait ${delay_ms}ms)"),
+            .GroupRateLimited { delay_ms } => s.push("group rate limited (wait ${delay_ms}ms)"),
+            .GroupFull(id) => s.push("group is full: $id"),
             .InvalidConfig(m) => s.push("invalid configuration: $m"),
             .WorkerClosed => s.push("worker closed"),
             .ConnectionClosed => s.push("connection closed"),

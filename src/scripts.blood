@@ -42,6 +42,30 @@ priv fn run_script_checked(connection: Connection, script: Script, keys: [str], 
     reply
 }
 
+/// A script to run together with others.
+priv struct ScriptCall {
+    priv script: Script
+    priv keys: Vec<str>
+    priv args: Vec<redis.Arg>
+}
+
+/// Runs scripts in one transaction, whose replies may be errors one by one.
+priv fn run_scripts(connection: Connection, calls: [ScriptCall]) -> Vec<Result<redis.Value, redis.ServerError>> needs { Redis } fails { Error } {
+    let key = calls[0].keys[0].clone()
+    let replies = Redis.run_all(connection, key, [script_command(call.script, call.keys, call.args.clone()) for call in calls], true)?
+    let missing: Vec<u64> = []
+    for i in 0..replies.len() {
+        if replies[i] is .Err(e) {
+            if e.is_noscript() { missing.push(i) }
+        }
+    }
+    if missing.is_empty() { return replies }
+    load_scripts(connection, key, [call.script.clone() for call in calls])?
+    let again = Redis.run_all(connection, key, [script_command(calls[i].script, calls[i].keys, calls[i].args.clone()) for i in missing], true)?
+    for i in 0..missing.len() { replies[missing[i]] = again[i].clone() }
+    replies
+}
+
 /// Makes sure the server knows `scripts`, whose failures inside a pipeline
 /// could not be retried one by one.
 priv fn load_scripts(connection: Connection, key: str, scripts: [Script]) needs { Redis } fails { Error } {

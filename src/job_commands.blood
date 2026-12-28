@@ -30,7 +30,9 @@ priv fn check_reply(reply: redis.Value, id: str, state: str) fails { Error } {
 
 priv fn job_state(connection: Connection, keys: Keys, id: str) -> JobState needs { Redis } fails { Error } {
     let places = keys_of(keys, ["completed", "failed", "delayed", "active", "wait", "paused", "waiting-children", "prioritized"])
-    JobState.parse(reply_text(run_script(connection, SCRIPT_GET_STATE, places, [text_arg(id)])?) ?? "")
+    let state = JobState.parse(reply_text(run_script(connection, SCRIPT_GET_STATE, places, [text_arg(id)])?) ?? "")
+    if state is .Unknown && run_group_call(connection, keys, "holds", [text_arg(id)])? == .Int(1) { return .Waiting }
+    state
 }
 
 priv fn json_values(texts: Map<str, str>) -> Map<str, std.json.Value> {
@@ -118,7 +120,11 @@ priv fn job_logs(connection: Connection, keys: Keys, id: str, range: Range) -> J
 }
 
 priv fn remove_job(connection: Connection, keys: Keys, id: str, children: bool) -> bool needs { Redis } fails { Error } {
-    let reply = run_script(connection, SCRIPT_REMOVE_JOB, [keys.job(id), keys.key("repeat")], [text_arg(id), flag_arg(children), .Str(key_prefix(keys))])?
+    let replies = run_scripts(connection, [
+        group_call(keys, "forget", [text_arg(id)]),
+        ScriptCall { script: SCRIPT_REMOVE_JOB, keys: [keys.job(id), keys.key("repeat")], args: [text_arg(id), flag_arg(children), .Str(key_prefix(keys))] },
+    ])?
+    let reply = slot_reply(replies[1])?
     check_reply(reply, id, "")?
     reply == .Int(1)
 }

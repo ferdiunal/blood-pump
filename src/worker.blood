@@ -31,6 +31,8 @@ pub struct WorkerOptions {
     pub error_delay_ms: u64 = 15_000
     /// Most jobs to start per period, across all workers with the same setting.
     pub limiter: RateLimit = RateLimit {}
+    /// Limits for each [[Group]] of jobs.
+    pub group: GroupLimits = GroupLimits {}
     /// Longest wait on a rate limit before asking again.
     pub max_rate_limit_delay_ms: u64 = 30_000
     /// Used for jobs that say nothing themselves.
@@ -99,6 +101,7 @@ pub struct Worker {
     priv blocking: WaitingConnection
     priv options: WorkerOptions
     priv concurrency: std.sync.Atomic<u64>
+    priv group_concurrency: std.sync.Atomic<u64>
     /// Slots in use, including while one fetches its next job.
     priv busy: std.sync.Atomic<u64>
     priv started: std.sync.Atomic<bool>
@@ -157,6 +160,7 @@ pub fn Worker.open(queue: str, options: WorkerOptions = WorkerOptions {}) -> Wor
         blocking
         options: options.clone()
         concurrency: std.sync.Atomic.new(options.concurrency)
+        group_concurrency: std.sync.Atomic.new(options.group.concurrency)
         busy: std.sync.Atomic.new(0u64)
         started: std.sync.Atomic.new(false)
         paused: std.sync.Atomic.new(false)
@@ -267,6 +271,7 @@ priv fn drive(worker: Worker, jobs: std.sync.Channel<Job>, failures: u64) -> u64
                     if left_ms > 0 { wait_for_job(worker, std.num.min(left_ms, MAX_DELAYED_WAIT_MS)) }
                 }
                 .RateLimited(left_ms) => rest(worker, std.num.min(left_ms, worker.options.max_rate_limit_delay_ms)),
+                .Held => wait_for_job(worker, worker.options.drain_delay_ms),
                 .Empty => {
                     emit(worker, .Drained)
                     wait_for_job(worker, worker.options.drain_delay_ms)
@@ -399,6 +404,7 @@ priv fn process_job(
     }
     // Otherwise the schedule would end here.
     if !scheduled { let _ = continue_schedule(worker, job) }
+    job.claim.group_limits.concurrency = worker.group_concurrency.load(.SeqCst)
     let next: Option<Job> = if worker.abandoning.load(.SeqCst) {
         // Its lock expires, and another worker picks the job up again.
         .None
@@ -497,6 +503,13 @@ priv fn handle_failure(worker: Worker, mut job: Job, error: Error, backoff: (Bac
             if (try requeue_limited(worker, job, delay_ms)) is .Err(e) { emit(worker, .Error(e.clone())) }
             return .None
         }
+        .GroupRateLimited { delay_ms } if is_grouped(job) => {
+            match try send_back(job, delay_ms, true) {
+                .Ok(_) => {}
+                .Err(e) => emit(worker, .Error(e)),
+            }
+            return .None
+        }
         _ => {}
     }
     let reason = "$error"
@@ -563,6 +576,7 @@ priv fn new_claim(worker: Worker) -> Claim {
         lock_ms: worker.options.lock_ms
         worker_name: worker.options.name.clone()
         limiter: worker.options.limiter
+        group_limits: GroupLimits { concurrency: worker.group_concurrency.load(.SeqCst), ..worker.options.group }
         metrics_points: worker.options.metrics_points
         remove_on_complete: worker.options.remove_on_complete
         remove_on_fail: worker.options.remove_on_fail
@@ -621,6 +635,10 @@ priv fn check_stalled(worker: Worker, done: std.sync.WaitFlag) needs { Redis, st
             }
             .Err(e) => emit(worker, .Error(e)),
         }
+        match try run_group_call(worker.connection, worker.keys, "repair", []) {
+            .Ok(_) => {}
+            .Err(e) => emit(worker, .Error(e)),
+        }
     }
 }
 
@@ -660,6 +678,13 @@ pub fn Worker.concurrency(worker: Worker) -> u64 { worker.concurrency.load(.SeqC
 /// Changes how many jobs run at once. When lowered, running jobs still finish.
 pub fn Worker.set_concurrency(worker: Worker, concurrency: u64) {
     worker.concurrency.store(std.num.max(concurrency, 1), .SeqCst)
+    wake(worker)
+}
+
+/// Changes [[GroupLimits.concurrency]] for the jobs this worker starts from now
+/// on. Other workers of the queue keep theirs.
+pub fn Worker.set_group_concurrency(worker: Worker, concurrency: u64) {
+    worker.group_concurrency.store(concurrency, .SeqCst)
     wake(worker)
 }
 
