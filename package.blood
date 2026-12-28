@@ -11,7 +11,4 @@ Package {
         Dep { name: "time", source: .Blood, caps: [.Fs] }
         Dep { name: "schedule", source: .Blood, caps: [.Clock] }
     ]
-    grants: [
-        Grant { via: ["redis", "tls.io"], caps: [.Fs, .Net] }
-    ]
 }

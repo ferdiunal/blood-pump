@@ -19,7 +19,8 @@ pub struct ConnectionOptions {
     /// hash tag: use a prefix such as `{bull}`.
     pub cluster_nodes: Vec<str> = []
     /// Most commands in flight at once; more wait for a free connection.
-    pub max_connections: u64 = 4
+    /// Connections are only made as needed.
+    pub max_connections: u64 = 16
     /// The name shown by `CLIENT LIST`.
     pub client_name: str = ""
     pub connect_timeout_ms: u64 = 10_000
