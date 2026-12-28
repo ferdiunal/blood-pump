@@ -57,7 +57,7 @@ priv fn deduplication_json(options: Deduplication) -> std.json.Value {
     out.finish()
 }
 
-priv fn repeat_json(repeat: RepeatOptions) -> std.json.Value {
+priv fn repeat_json(repeat: RepeatOptions) -> std.json.ObjectBuilder {
     let out = std.json.object()
     push_text(mut out, "pattern", repeat.pattern)
     push_number(mut out, "every", repeat.every_ms)
@@ -67,7 +67,7 @@ priv fn repeat_json(repeat: RepeatOptions) -> std.json.Value {
     push_number(mut out, "startDate", repeat.start_date_ms)
     push_number(mut out, "endDate", repeat.end_date_ms)
     push_text(mut out, "tz", repeat.tz)
-    out.finish()
+    out
 }
 
 /// The short name BullMQ stores for a child's failure policy.
@@ -107,7 +107,7 @@ priv fn options_json(options: JobOptions) -> std.json.Value {
         parent.push("queue", json_str(options.parent.queue))
         out.push("parent", parent.finish())
     }
-    if options.repeat is .Some(repeat) { out.push("repeat", repeat_json(repeat)) }
+    if options.repeat is .Some(repeat) { out.push("repeat", repeat_json(repeat).finish()) }
     push_text(mut out, "repeatJobKey", options.repeat_job_key)
     push_number(mut out, "prevMillis", options.previous_run_ms)
     out.finish()

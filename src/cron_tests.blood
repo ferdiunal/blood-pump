@@ -1,0 +1,59 @@
+namespace bullmq
+
+/// The next `count` matches after `after`, both in RFC 3339 UTC.
+priv fn runs(pattern: str, tz: str, after: str, count: u64) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let start = std.time.parse_rfc3339(after) ?? fail Error.Json(after.clone())
+    let at_ms = (start.ns / 1_000_000).to_u64()
+    let found: Vec<str> = []
+    for _ in 0..count {
+        let .Some(next_ms) = next_cron_ms(pattern, tz, at_ms)? else { break }
+        at_ms = next_ms
+        found.push(std.time.format_rfc3339(std.time.Timestamp { ns: at_ms.to_i64() * 1_000_000 }))
+    }
+    found
+}
+
+test "patterns with a seconds field" {
+    provide { std.sys.Host } {
+        assert runs("*/20 * * * * *", "", "2024-01-01T00:00:10Z", 4)? == ["2024-01-01T00:00:20Z", "2024-01-01T00:00:40Z", "2024-01-01T00:01:00Z", "2024-01-01T00:01:20Z"].to_vec()
+        assert runs("30 0 12 * * *", "", "2024-01-01T12:00:30Z", 1)? == ["2024-01-02T12:00:30Z"].to_vec()
+    }
+}
+
+test "patterns with five fields and presets" {
+    provide { std.sys.Host } {
+        assert runs("*/15 9 * * MON-FRI", "", "2024-01-05T09:30:00Z", 3)? == ["2024-01-05T09:45:00Z", "2024-01-08T09:00:00Z", "2024-01-08T09:15:00Z"].to_vec()
+        assert runs("0 0 1 JAN ?", "", "2024-06-01T00:00:00Z", 1)? == ["2025-01-01T00:00:00Z"].to_vec()
+        assert runs("@daily", "", "2024-01-01T00:00:00Z", 1)? == ["2024-01-02T00:00:00Z"].to_vec()
+    }
+}
+
+test "last days and numbered weekdays" {
+    provide { std.sys.Host } {
+        assert runs("0 0 L * *", "", "2024-01-31T00:00:00Z", 3)? == ["2024-02-29T00:00:00Z", "2024-03-31T00:00:00Z", "2024-04-30T00:00:00Z"].to_vec()
+        assert runs("0 9 * * FRI#3", "", "2024-01-01T00:00:00Z", 2)? == ["2024-01-19T09:00:00Z", "2024-02-16T09:00:00Z"].to_vec()
+        assert runs("0 9 ? * 5L", "", "2024-01-01T00:00:00Z", 2)? == ["2024-01-26T09:00:00Z", "2024-02-23T09:00:00Z"].to_vec()
+        assert runs("0 0 * * 7L", "", "2024-01-01T00:00:00Z", 1)? == ["2024-01-28T00:00:00Z"].to_vec()
+    }
+}
+
+test "time zones follow daylight saving" {
+    provide { std.sys.Host } {
+        assert runs("0 9 * * *", "Europe/Istanbul", "2024-01-01T00:00:00Z", 1)? == ["2024-01-01T06:00:00Z"].to_vec()
+        // Clocks jumped from 02:00 to 03:00 on 10 March.
+        assert runs("30 2 * * *", "America/New_York", "2024-03-09T12:00:00Z", 2)? == ["2024-03-10T07:00:00Z", "2024-03-11T06:30:00Z"].to_vec()
+        assert runs("30 * * * *", "America/New_York", "2024-03-10T06:00:00Z", 2)? == ["2024-03-10T06:30:00Z", "2024-03-10T07:30:00Z"].to_vec()
+        // And back from 02:00 to 01:00 on 3 November.
+        assert runs("30 1 * * *", "America/New_York", "2024-11-03T00:00:00Z", 2)? == ["2024-11-03T05:30:00Z", "2024-11-04T06:30:00Z"].to_vec()
+        assert runs("30 * * * *", "America/New_York", "2024-11-03T05:00:00Z", 2)? == ["2024-11-03T05:30:00Z", "2024-11-03T06:30:00Z"].to_vec()
+    }
+}
+
+test "bad patterns and zones are refused" {
+    provide { std.sys.Host } {
+        for pattern in ["", "nope", "* * * *", "61 * * * * *", "0 0 L * 5", "0 0 * * 5#6", "0 0 * * 1-5L"] {
+            assert (try next_cron_ms(pattern, "", 0)) is .Err(.InvalidConfig(_))
+        }
+        assert (try next_cron_ms("* * * * *", "Mars/Olympus", 0)) is .Err(.InvalidConfig(_))
+    }
+}

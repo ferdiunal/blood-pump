@@ -197,7 +197,7 @@ pub fn Worker.close(move worker: Worker) needs { Redis } {
 /// errors that mean something special are listed at [[Error]].
 ///
 /// Jobs run in parallel, so whatever the processor shares must allow for that.
-pub fn Worker.run(worker: Worker, processor: (mut Job, JobContext) -> Result<std.json.Value, Error>) needs { Redis, std.tasks.Tasks, std.sys.Clock } fails { Error } {
+pub fn Worker.run(worker: Worker, processor: (mut Job, JobContext) -> Result<std.json.Value, Error>) needs { Redis, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } fails { Error } {
     worker.run_with(processor, { request => .Some(request.delay_ms) })?
 }
 
@@ -207,7 +207,7 @@ pub fn Worker.run_with(
     worker: Worker,
     processor: (mut Job, JobContext) -> Result<std.json.Value, Error>,
     backoff: (BackoffRequest) -> Option<u64>,
-) needs { Redis, std.tasks.Tasks, std.sys.Clock } fails { Error } {
+) needs { Redis, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } fails { Error } {
     if worker.started.swap(true, .SeqCst) { fail .InvalidConfig("A worker can only run once") }
     let jobs = std.sync.Channel.unbounded<Job>()
     defer std.sync.Channel.release(move jobs)
@@ -367,7 +367,7 @@ priv fn run_slot(
     jobs: std.sync.Channel<Job>,
     processor: (mut Job, JobContext) -> Result<std.json.Value, Error>,
     backoff: (BackoffRequest) -> Option<u64>,
-) needs { Redis, std.sys.Clock } {
+) needs { Redis, std.sys.Clock, std.sys.Fs } {
     while true {
         let next: Option<Job> = (try jobs.recv()).ok()
         if next is .None { return }
@@ -388,7 +388,7 @@ priv fn process_job(
     move job: Job,
     processor: (mut Job, JobContext) -> Result<std.json.Value, Error>,
     backoff: (BackoffRequest) -> Option<u64>,
-) -> Option<Job> needs { Redis, std.sys.Clock } {
+) -> Option<Job> needs { Redis, std.sys.Clock, std.sys.Fs } {
     let id = job.id.clone()
     let cancel = std.tasks.CancelSource.new()
     defer cancel.close()
@@ -396,12 +396,15 @@ priv fn process_job(
         active.push_linear(ActiveJob { id: id.clone(), token: job.claim.token.clone(), cancel: cancel.share() })
     }
     emit(worker, .Active { id: id.clone() })
+    let scheduled = continue_schedule(worker, job)
     let reason = doomed(worker, job)
     let result: Result<std.json.Value, Error> = if !reason.is_empty() {
         .Err(.Unrecoverable(reason))
     } else {
         processor(mut job, JobContext { worker, token: cancel.token() })
     }
+    // Otherwise the schedule would end here.
+    if !scheduled { let _ = continue_schedule(worker, job) }
     let next: Option<Job> = if worker.abandoning.load(.SeqCst) {
         // Its lock expires, and another worker picks the job up again.
         .None
@@ -422,6 +425,18 @@ priv fn process_job(
         .None => {}
     }
     next
+}
+
+/// Adds the next job of a schedule. Returns `false` if that is worth retrying.
+priv fn continue_schedule(worker: Worker, job: Job) -> bool needs { Redis, std.sys.Clock, std.sys.Fs } {
+    if job.repeat_job_key.is_empty() { return true }
+    match try schedule_next(job) {
+        .Ok(_) => true,
+        .Err(e) => {
+            emit(worker, .Error(.Failed("Cannot schedule the job after ${job.id}: $e")))
+            !is_connection_error(e)
+        }
+    }
 }
 
 priv fn forget(move job: ActiveJob) {

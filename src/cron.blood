@@ -1,0 +1,132 @@
+/// Cron expressions as other BullMQ clients understand them: five fields with
+/// an optional sixth in front for seconds, `?`, `L` and `#`.
+namespace bullmq
+
+priv struct Cron {
+    /// The seconds of a matching minute, in order.
+    priv seconds: Vec<u64>
+    priv minutes: schedule.CronSchedule
+    priv day: DayRule
+    /// Jobs at fixed hours run once when clocks change; others just carry on.
+    priv every_hour: bool
+}
+
+/// What `schedule` has no notation for.
+@derive(Copy, Eq)
+priv enum DayRule {
+    Any
+    /// `L` as the day of the month.
+    LastDay
+    /// `5#3` as the weekday, the third Friday of a month.
+    Nth { weekday: i64, nth: i64 }
+    /// `5L` as the weekday, the last Friday of a month.
+    Last { weekday: i64 }
+}
+
+priv fn bad_cron(pattern: str, why: str) -> Error { .InvalidConfig("Invalid cron pattern '$pattern': $why") }
+
+priv fn Cron.parse(pattern: str) -> Cron fails { Error } {
+    let fields = [field.clone() for field in pattern.split_whitespace()]
+    let seconds: Vec<u64> = [0]
+    if fields.len() == 6 {
+        // Seconds follow the rules of the minute field.
+        let as_minutes = parse_minutes(pattern, "${fields[0]} * * * *")?
+        seconds = [second for second in 0..60u64 if as_minutes.matches_at_offset(second.to_i64() * 60_000_000_000, 0)]
+        fields = [fields[i].clone() for i in 1..6]
+    }
+    if fields.len() != 5 {
+        // Presets such as `@daily`.
+        return Cron { seconds, minutes: parse_minutes(pattern, pattern)?, day: .Any, every_hour: false }
+    }
+    for i in [2u64, 4] {
+        if fields[i] == "?" { fields[i] = "*" }
+    }
+    let day: DayRule = .Any
+    if fields[2] == "L" || fields[2] == "l" {
+        day = .LastDay
+    } else if fields[4].contains("#") || fields[4].ends_with("L") || fields[4].ends_with("l") {
+        day = weekday_rule(pattern, fields[4])?
+    }
+    if day != .Any {
+        if (if day == .LastDay { fields[4] } else { fields[2] }) != "*" {
+            fail bad_cron(pattern, "L and # cannot be combined with other days")
+        }
+        fields[2] = "*"
+        fields[4] = "*"
+    }
+    Cron { seconds, minutes: parse_minutes(pattern, std.text.join(fields, " "))?, day, every_hour: fields[1].starts_with("*") }
+}
+
+priv fn parse_minutes(pattern: str, fields: str) -> schedule.CronSchedule fails { Error } {
+    schedule.CronSchedule.parse(fields) catch { e => fail bad_cron(pattern, "${e.kind} in ${e.field}") }
+}
+
+/// Reads `5#3`, `FRI#3`, `5L` or `FRIL`.
+priv fn weekday_rule(pattern: str, field: str) -> DayRule fails { Error } {
+    let at = field.find("#") ?? field.len() - 1
+    let name = field[0..at]
+    let only = parse_minutes(pattern, "0 0 * * $name")?
+    // 1970-01-04 was a Sunday.
+    let days = [day for day in 0..7i64 if only.matches_at_offset((day + 3) * DAY_NS, 0)]
+    if days.len() != 1 { fail bad_cron(pattern, "expected one weekday") }
+    if !field.contains("#") { return .Last { weekday: days[0] } }
+    let nth = field[at + 1..field.len()].parse_i64() ?? 0
+    if nth < 1 || nth > 5 { fail bad_cron(pattern, "expected a number from 1 to 5 after #") }
+    .Nth { weekday: days[0], nth }
+}
+
+priv const DAY_NS: i64 = 86_400_000_000_000
+
+/// The first time after `after_ms` that matches in `zone`, in Unix
+/// milliseconds.
+priv fn Cron.next_after(cron: Cron, after_ms: u64, zone: time.TimeZone) -> Option<u64> {
+    let gap: schedule.GapPolicy = if cron.every_hour { .Skip } else { .ShiftForward }
+    let fold: schedule.FoldPolicy = if cron.every_hour { .Both } else { .First }
+    // The minute under way may have seconds left.
+    let from_ns = (after_ms / 60_000 * 60_000).to_i64() * 1_000_000 - 1
+    // Ten years without a match mean there is none.
+    let limit_ns = from_ns + 3660 * DAY_NS
+    while from_ns < limit_ns {
+        let next = cron.minutes.next_after_with_offset(from_ns, { ns => zone.offset_at(ns / 1_000_000_000).offset_secs }, gap, fold)
+        let .Some(minute_ns) = next else { return .None }
+        let local_ns = minute_ns + zone.offset_at(minute_ns / 1_000_000_000).offset_secs.to_i64() * 1_000_000_000
+        if cron.day.matches(local_ns / DAY_NS) {
+            for second in cron.seconds {
+                let at_ms = (minute_ns / 1_000_000).to_u64() + second * 1000
+                if at_ms > after_ms { return .Some(at_ms) }
+            }
+            from_ns = minute_ns
+        } else {
+            // Skip the day, short of any change of clocks at its end.
+            let left_ns = DAY_NS - local_ns % DAY_NS - 3 * 3_600_000_000_000
+            from_ns = minute_ns + std.num.max(left_ns, 0)
+        }
+    }
+    .None
+}
+
+/// `day` counts from 1970-01-01.
+priv fn DayRule.matches(rule: DayRule, day: i64) -> bool {
+    let date = std.time.civil_from_days(day)
+    let left = (std.time.days_in_month(date.year, date.month) - date.day).to_i64()
+    match rule {
+        .Any => true,
+        .LastDay => left == 0,
+        .Nth { weekday, nth } => (day + 4) % 7 == weekday && (date.day.to_i64() - 1) / 7 + 1 == nth,
+        .Last { weekday } => (day + 4) % 7 == weekday && left < 7,
+    }
+}
+
+/// When a cron `pattern` next matches after `after_ms`. An empty `tz` is UTC.
+priv fn next_cron_ms(pattern: str, tz: str, after_ms: u64) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let cron = Cron.parse(pattern)?
+    let zone = if tz.is_empty() {
+        time.TimeZone.utc()
+    } else {
+        time.load_system(tz) catch {
+            time.TzError { kind, .. } => fail .InvalidConfig("Unknown time zone '$tz': $kind"),
+            std.sys.IoError { kind, .. } => fail .InvalidConfig("Cannot load time zone '$tz': $kind"),
+        }
+    }
+    cron.next_after(after_ms, zone)
+}

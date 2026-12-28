@@ -1,0 +1,210 @@
+namespace bullmq
+
+/// When a scheduler adds jobs, and which. It needs either a `pattern` or
+/// `every_ms`.
+pub struct SchedulerOptions {
+    /// A cron expression with five fields, or six with the seconds in front.
+    pub pattern: str = ""
+    /// IANA name of the time zone for `pattern`. Defaults to UTC.
+    pub tz: str = ""
+    /// Milliseconds between jobs. The first is added at once.
+    pub every_ms: u64 = 0
+    /// Moves the jobs of `every_ms` away from its multiples.
+    pub offset_ms: u64 = 0
+    /// Most jobs to add in total. Zero is no limit.
+    pub limit: u64 = 0
+    /// Unix milliseconds before which no job is due.
+    pub start_date_ms: u64 = 0
+    /// Unix milliseconds after which no more jobs are added.
+    pub end_date_ms: u64 = 0
+    /// Add the first job of a `pattern` at once.
+    pub immediately: bool = false
+    /// Name of the jobs. Defaults to the scheduler's id.
+    pub name: str = ""
+    /// Data of the jobs, made with [[json]]. Defaults to an empty object.
+    pub data: std.json.Value = .Null
+    pub job: JobOptions = JobOptions {}
+}
+
+/// A scheduler as stored in Redis.
+pub struct Scheduler {
+    pub id: str
+    /// Name of its jobs.
+    pub name: str
+    pub schedule: RepeatOptions
+    /// When the next job is due, in Unix milliseconds.
+    pub next_ms: u64
+    /// How many jobs it has added.
+    pub count: u64
+    pub data: std.json.Value
+    pub job: JobOptions
+}
+
+priv fn check_schedule(options: SchedulerOptions, now: u64) fails { Error } {
+    if options.pattern.is_empty() == (options.every_ms == 0) {
+        fail .InvalidConfig("A scheduler needs either a pattern or every_ms")
+    }
+    if options.immediately && options.start_date_ms > 0 {
+        fail .InvalidConfig("immediately and start_date_ms exclude each other")
+    }
+    if options.end_date_ms > 0 && options.end_date_ms <= now {
+        fail .InvalidConfig("end_date_ms must be in the future")
+    }
+}
+
+priv fn scheduled_job_id(scheduler: str, due_ms: u64) -> str { "repeat:$scheduler:$due_ms" }
+
+/// Creates a scheduler, or changes the one with the same `id`, and returns the
+/// next job.
+///
+/// Workers add each further job when they start on the one before, so jobs
+/// never pile up while no worker runs.
+pub fn Queue.upsert_scheduler(queue: Queue, id: str, options: SchedulerOptions) -> Job needs { Redis, std.sys.Clock, std.sys.Fs } fails { Error } {
+    if id.is_empty() { fail .InvalidConfig("A scheduler needs an id") }
+    let now = now_ms()
+    check_schedule(options, now)?
+    let next_ms: u64 = 0
+    if !options.pattern.is_empty() {
+        // Also checks the pattern when it is not used yet.
+        let first = next_cron_ms(options.pattern, options.tz, std.num.max(now, options.start_date_ms))?
+        next_ms = if options.immediately { now } else { first ?? fail .InvalidConfig("Cron pattern '${options.pattern}' never matches") }
+    }
+    let repeat = RepeatOptions {
+        pattern: options.pattern.clone()
+        tz: options.tz.clone()
+        every_ms: options.every_ms
+        offset_ms: if options.every_ms > 0 { options.offset_ms } else { 0 }
+        limit: options.limit
+        start_date_ms: options.start_date_ms
+        end_date_ms: options.end_date_ms
+    }
+    let name = if options.name.is_empty() { id.clone() } else { options.name.clone() }
+    let stored = repeat_json(repeat)
+    stored.push("name", json_str(name))
+    let template = with_defaults(options.job, queue.defaults)
+    let data = if options.data == .Null { "{}" } else { options.data.encode() }
+    check_job(name, data, template)?
+    let job = next_scheduled_job(id, template, repeat, next_ms, now)
+    let keys = keys_of(queue.keys, ["repeat", "delayed", "wait", "paused", "meta", "prioritized", "marker", "id", "events", "pc", "active"])
+    let reply = run_script_checked(queue.connection, SCRIPT_ADD_JOB_SCHEDULER, keys, [
+        .Uint(next_ms),
+        packed_json(stored.finish()),
+        text_arg(id),
+        text_arg(data),
+        packed_options(template),
+        packed_options(job),
+        .Uint(now),
+        .Str(key_prefix(queue.keys)),
+        .Str(""),
+    ])?
+    let parts = reply_items(reply)
+    if parts.len() < 2 { fail .Redis(.TypeMismatch { expected: "a job id and its delay", got: "something else" }) }
+    added_job(queue.connection, queue.keys, reply_text(parts[0]) ?? "", NewJob {
+        name
+        data
+        options: JobOptions { delay_ms: reply_u64(parts[1]), ..job }
+        timestamp_ms: now
+    })
+}
+
+/// Options of the job a scheduler adds next. With `every_ms`, Redis works out
+/// when that is and `due_ms` is zero.
+priv fn next_scheduled_job(scheduler: str, template: JobOptions, repeat: RepeatOptions, due_ms: u64, now: u64) -> JobOptions {
+    JobOptions {
+        job_id: if due_ms > 0 { scheduled_job_id(scheduler, due_ms) } else { "" }
+        delay_ms: due_ms.saturating_sub(now)
+        timestamp_ms: now
+        previous_run_ms: due_ms
+        repeat: .Some(RepeatOptions { count: repeat.count + 1, ..repeat.clone() })
+        repeat_job_key: scheduler.clone()
+        ..template.clone()
+    }
+}
+
+/// Has the scheduler that made `job` add its next one, unless it is finished.
+/// Repeating this for the same job changes nothing.
+priv fn schedule_next(job: Job) needs { Redis, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let repeat: RepeatOptions = match job.options.repeat { .Some(repeat) => repeat.clone(), .None => RepeatOptions {} }
+    let now = now_ms()
+    if repeat.limit > 0 && repeat.count >= repeat.limit { return }
+    if repeat.end_date_ms > 0 && now > repeat.end_date_ms { return }
+    let next_ms: u64 = 0
+    if !repeat.pattern.is_empty() {
+        let after_ms = std.num.max(std.num.max(now, job.options.previous_run_ms), repeat.start_date_ms)
+        next_ms = next_cron_ms(repeat.pattern, repeat.tz, after_ms)? ?? return
+    }
+    let id = job.repeat_job_key.clone()
+    let keys = keys_of(job.keys, ["repeat", "delayed", "wait", "paused", "meta", "prioritized", "marker", "id", "events", "pc"])
+    keys.append_move([job.key(), job.keys.key("active")])
+    let _ = run_script_checked(job.connection, SCRIPT_UPDATE_JOB_SCHEDULER, keys, [
+        .Uint(next_ms),
+        text_arg(id),
+        .Str(job.data.encode()),
+        packed_options(next_scheduled_job(id, job.options, repeat, next_ms, now)),
+        .Uint(now),
+        .Str(key_prefix(job.keys)),
+        text_arg(job.id),
+    ])?
+}
+
+priv fn scheduler_from_hash(id: str, fields: Map<str, str>, next_ms: u64) -> Scheduler {
+    Scheduler {
+        id: id.clone()
+        name: field(fields, "name")
+        schedule: RepeatOptions {
+            pattern: field(fields, "pattern")
+            tz: field(fields, "tz")
+            every_ms: field_u64(fields, "every") ?? 0
+            offset_ms: field_u64(fields, "offset") ?? 0
+            limit: field_u64(fields, "limit") ?? 0
+            start_date_ms: field_u64(fields, "startDate") ?? 0
+            end_date_ms: field_u64(fields, "endDate") ?? 0
+        }
+        next_ms
+        count: field_u64(fields, "ic") ?? 0
+        data: json_or_null(field(fields, "data"))
+        job: options_from_json(json_or_null(field(fields, "opts")))
+    }
+}
+
+pub fn Queue.scheduler(queue: Queue, id: str) -> Option<Scheduler> needs { Redis } fails { Error } {
+    let parts = reply_items(run_script(queue.connection, SCRIPT_GET_JOB_SCHEDULER, [queue.keys.key("repeat")], [text_arg(id)])?)
+    if parts.len() < 2 { return .None }
+    let fields = reply_hash(parts[0])
+    if fields.is_empty() { return .None }
+    .Some(scheduler_from_hash(id, fields, reply_u64(parts[1])))
+}
+
+/// Schedulers by when their next job is due, the soonest first unless `range`
+/// says otherwise.
+pub fn Queue.schedulers(queue: Queue, range: Range = Range {}) -> Vec<Scheduler> needs { Redis } fails { Error } {
+    let key = queue.keys.key("repeat")
+    let command: Vec<redis.Arg> = [.Str("ZRANGE"), text_arg(key), .Int(range.first), .Int(range.last)]
+    if !range.ascending { command.push(.Str("REV")) }
+    command.push(.Str("WITHSCORES"))
+    let found = reply_items(Redis.run(queue.connection, key, command)?)
+    let commands: Vec<Vec<redis.Arg>> = []
+    for i in 0..found.len() / 2 {
+        commands.push([.Str("HGETALL"), .Str("$key:${reply_text(found[2 * i]) ?? ""}")])
+    }
+    let hashes = Redis.run_all(queue.connection, key, commands, false)?
+    let schedulers: Vec<Scheduler> = []
+    for i in 0..hashes.len() {
+        if hashes[i] is .Ok(hash) {
+            let fields = reply_hash(hash)
+            if fields.is_empty() { continue }
+            schedulers.push(scheduler_from_hash(reply_text(found[2 * i]) ?? "", fields, reply_u64(found[2 * i + 1])))
+        }
+    }
+    schedulers
+}
+
+pub fn Queue.scheduler_count(queue: Queue) -> u64 needs { Redis } fails { Error } {
+    let key = queue.keys.key("repeat")
+    reply_u64(Redis.run(queue.connection, key, [.Str("ZCARD"), text_arg(key)])?)
+}
+
+/// Removes a scheduler along with its next job. Returns whether it existed.
+pub fn Queue.remove_scheduler(queue: Queue, id: str) -> bool needs { Redis } fails { Error } {
+    run_script(queue.connection, SCRIPT_REMOVE_JOB_SCHEDULER, keys_of(queue.keys, ["repeat", "delayed", "events"]), [text_arg(id), .Str(key_prefix(queue.keys))])? == .Int(0)
+}

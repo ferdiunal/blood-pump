@@ -6,7 +6,7 @@ priv fn test_worker(queue: Queue, options: WorkerOptions = WorkerOptions {}) -> 
 
 /// Runs `processor` until `count` attempts have ended, and returns the events
 /// up to then, without `Ready`, `Active` and `Drained`.
-priv fn run_until(worker: Worker, count: u64, processor: (mut Job, JobContext) -> Result<std.json.Value, Error>) -> Vec<WorkerEvent> needs { Redis, std.tasks.Tasks, std.sys.Clock } {
+priv fn run_until(worker: Worker, count: u64, processor: (mut Job, JobContext) -> Result<std.json.Value, Error>) -> Vec<WorkerEvent> needs { Redis, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
     scope {
         let watch: std.tasks.Task<Vec<WorkerEvent>, std.tasks.NoError> = fork {
             let events = collect_events(worker, count)
