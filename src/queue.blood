@@ -1,0 +1,580 @@
+namespace bullmq
+
+/// What this library writes to a queue's metadata.
+pub const LIBRARY_VERSION: str = "bullmq-blood:0.1.0"
+
+pub struct QueueOptions {
+    pub connection: ConnectionOptions = ConnectionOptions {}
+    /// Comes before every key. Must match between producers and workers.
+    pub prefix: str = "bull"
+    /// Defaults for every job added through this queue.
+    pub job: JobOptions = JobOptions {}
+}
+
+/// Adds jobs to a queue and inspects or manages those in it.
+pub struct Queue {
+    pub name: str
+    pub keys: Keys
+    pub connection: Connection
+    priv defaults: JobOptions
+}
+
+/// One of several jobs for [[Queue.add_bulk]].
+pub struct BulkJob {
+    pub name: str
+    pub data: std.json.Value = .Null
+    pub options: JobOptions = JobOptions {}
+}
+
+/// Connects to a queue, which comes into being with its first job.
+pub fn Queue.open(name: str, options: QueueOptions = QueueOptions {}) -> Queue needs { Redis } fails { Error } {
+    check_queue_name(name)?
+    check_prefix(options.prefix)?
+    let connection = Redis.open(options.connection)?
+    match try Queue.on(connection, name, options) {
+        .Ok(queue) => queue,
+        .Err(e) => {
+            Redis.close(connection)
+            fail e
+        }
+    }
+}
+
+/// [[Queue.open]] over an existing connection, which several queues can share.
+pub fn Queue.on(connection: Connection, name: str, options: QueueOptions = QueueOptions {}) -> Queue needs { Redis } fails { Error } {
+    check_queue_name(name)?
+    check_prefix(options.prefix)?
+    let keys = Keys { prefix: options.prefix.clone(), name: name.clone() }
+    let meta = keys.key("meta")
+    let _ = Redis.run(connection, meta, [.Str("HSET"), text_arg(meta), .Str("library"), .Str(LIBRARY_VERSION)])?
+    Queue { name: name.clone(), keys, connection, defaults: options.job.clone() }
+}
+
+/// Closes the connection. The queue itself stays in Redis.
+pub fn Queue.close(queue: Queue) needs { Redis } { Redis.close(queue.connection) }
+
+/// Adds a job.
+///
+/// ```blood
+/// queue.add("email", Email { to: "ann@example.com" }, attempts: 3, delay_ms: 5000)?
+/// ```
+///
+/// If a job with the same [[JobOptions.job_id]] or active deduplication exists,
+/// nothing is added and the result has the existing job's id.
+pub fn Queue.add<T: std.Json>(queue: Queue, name: str, data: T, options: JobOptions = JobOptions {}) -> Job needs { Redis, std.sys.Clock } fails { Error } {
+    let job = new_job(queue, name, std.json.encode(data), options)?
+    let kind = add_kind(job.options)
+    let reply = run_script(queue.connection, add_script(kind), add_keys(queue.keys, kind), add_args(queue.keys, job)?)?
+    added_job(queue.connection, queue.keys, added_id(reply)?, job)
+}
+
+priv fn new_job(queue: Queue, name: str, data: str, options: JobOptions) -> NewJob needs { std.sys.Clock } fails { Error } {
+    let merged = with_defaults(options, queue.defaults)
+    check_job(name, data, merged)?
+    NewJob {
+        name: name.clone()
+        data: data.clone()
+        timestamp_ms: number_or(merged.timestamp_ms, now_ms())
+        options: merged
+    }
+}
+
+/// Adds jobs in one round trip, all of them or, if an option is invalid, none.
+pub fn Queue.add_bulk(queue: Queue, jobs: [BulkJob]) -> Vec<Job> needs { Redis, std.sys.Clock } fails { Error } {
+    if jobs.is_empty() { return [] }
+    let added: Vec<NewJob> = []
+    let commands: Vec<Vec<redis.Arg>> = []
+    let scripts: Vec<Script> = []
+    for job in jobs {
+        let new = new_job(queue, job.name, job.data.encode(), job.options)?
+        let script = add_script(add_kind(new.options))
+        commands.push(script_command(script, add_keys(queue.keys, add_kind(new.options)), add_args(queue.keys, new)?))
+        if !scripts.any({ known => known.sha == script.sha }) { scripts.push(script) }
+        added.push(new)
+    }
+    let key = queue.keys.key("meta")
+    load_scripts(queue.connection, key, scripts)?
+    let replies = Redis.run_all(queue.connection, key, commands, true)?
+    let result: Vec<Job> = []
+    for i in 0..added.len() {
+        result.push(added_job(queue.connection, queue.keys, added_id(slot_reply(replies[i])?)?, added[i]))
+    }
+    result
+}
+
+/// Stops workers from taking jobs. Those already running continue.
+pub fn Queue.pause(queue: Queue) needs { Redis } fails { Error } { set_paused(queue, "wait", "paused", "paused")? }
+
+pub fn Queue.resume(queue: Queue) needs { Redis } fails { Error } { set_paused(queue, "paused", "wait", "resumed")? }
+
+priv fn set_paused(queue: Queue, move from_list: str, move to_list: str, event: str) needs { Redis } fails { Error } {
+    let keys = keys_of(queue.keys, [from_list, to_list, "meta", "prioritized", "events", "delayed", "marker"])
+    let _ = run_script(queue.connection, SCRIPT_PAUSE, keys, [text_arg(event)])?
+}
+
+pub fn Queue.is_paused(queue: Queue) -> bool needs { Redis } fails { Error } { queue.meta()?.paused }
+
+pub fn Queue.job(queue: Queue, id: str) -> Option<Job> needs { Redis } fails { Error } {
+    fetch_job(queue.connection, queue.keys, id)?
+}
+
+pub fn Queue.job_state(queue: Queue, id: str) -> JobState needs { Redis } fails { Error } {
+    job_state(queue.connection, queue.keys, id)?
+}
+
+priv const LISTED_STATES: [JobState; 8] = [.Active, .Completed, .Delayed, .Failed, .Paused, .Prioritized, .Waiting, .WaitingChildren]
+
+/// The Redis names of `states`, or of all of them when there are none. Waiting
+/// jobs sit elsewhere while the queue is paused, so asking for them covers both.
+priv fn state_names(states: [JobState]) -> Vec<str> {
+    let names: Vec<str> = []
+    for state in if states.is_empty() { LISTED_STATES.to_vec() } else { states.to_vec() } {
+        if !names.contains(state.key()) { names.push(state.key()) }
+    }
+    if names.contains("wait") && !names.contains("paused") { names.push("paused") }
+    names
+}
+
+priv fn append_texts(mut args: Vec<redis.Arg>, texts: [str]) {
+    for text in texts { args.push(text_arg(text)) }
+}
+
+/// Lists jobs in the given states, or in any when there are none.
+///
+/// The range applies to each state separately.
+pub fn Queue.jobs(queue: Queue, states: [JobState], range: Range = Range {}) -> Vec<Job> needs { Redis } fails { Error } {
+    // Finds replacements for ids whose job is gone, in at most this many steps.
+    let backfill: u64 = 5
+    let args: Vec<redis.Arg> = [.Int(range.first), .Int(range.last), flag_arg(range.ascending), .Uint(backfill)]
+    append_texts(mut args, state_names(states))
+    let jobs: Vec<Job> = []
+    let seen: std.Set<str> = std.Set.new()
+    for group in reply_items(run_script(queue.connection, SCRIPT_GET_JOBS, [key_prefix(queue.keys)], args)?) {
+        let .Array(entries) = group else { continue }
+        for entry in entries {
+            let .Array(parts) = entry else { continue }
+            if parts.len() < 2 { continue }
+            let id = reply_text(parts[0]) ?? ""
+            let fields = reply_hash(parts[1])
+            if fields.is_empty() || seen.contains(id) { continue }
+            jobs.push(job_from_hash(queue.connection, queue.keys, id, fields))
+            seen.insert(id)
+        }
+    }
+    jobs
+}
+
+/// Like [[Queue.jobs]], but only their ids.
+pub fn Queue.job_ids(queue: Queue, states: [JobState], range: Range = Range {}) -> Vec<str> needs { Redis } fails { Error } {
+    let names = state_names(states)
+    let args: Vec<redis.Arg> = [.Int(range.first), .Int(range.last), flag_arg(range.ascending)]
+    append_texts(mut args, names)
+    let groups = reply_items(run_script(queue.connection, SCRIPT_GET_RANGES, [key_prefix(queue.keys)], args)?)
+    let ids: Vec<str> = []
+    let seen: std.Set<str> = std.Set.new()
+    for i in 0..groups.len() {
+        let group = reply_texts(groups[i])
+        // New jobs enter lists at the front, so those come newest first.
+        let is_list = names[i] == "wait" || names[i] == "paused" || names[i] == "active"
+        if range.ascending && is_list { group.reverse() }
+        for id in group {
+            if seen.contains(id) { continue }
+            seen.insert(id.clone())
+            ids.push(id.clone())
+        }
+    }
+    ids
+}
+
+/// How many jobs are in each state.
+pub fn Queue.counts(queue: Queue) -> JobCounts needs { Redis } fails { Error } {
+    let args: Vec<redis.Arg> = [.Str(state.key()) for state in LISTED_STATES]
+    let reply = reply_items(run_script(queue.connection, SCRIPT_GET_COUNTS, [key_prefix(queue.keys)], args)?)
+    if reply.len() < 8 { return JobCounts {} }
+    JobCounts {
+        active: reply_u64(reply[0])
+        completed: reply_u64(reply[1])
+        delayed: reply_u64(reply[2])
+        failed: reply_u64(reply[3])
+        paused: reply_u64(reply[4])
+        prioritized: reply_u64(reply[5])
+        waiting: reply_u64(reply[6])
+        waiting_children: reply_u64(reply[7])
+    }
+}
+
+/// How many waiting jobs have each of `priorities`, where zero is none.
+pub fn Queue.counts_by_priority(queue: Queue, priorities: [u64]) -> Map<u64, u64> needs { Redis } fails { Error } {
+    let args: Vec<redis.Arg> = [.Uint(priority) for priority in priorities]
+    let reply = reply_items(run_script(queue.connection, SCRIPT_GET_COUNTS_PER_PRIORITY, keys_of(queue.keys, ["wait", "prioritized"]), args)?)
+    let counts: Map<u64, u64> = Map.new()
+    for i in 0..std.num.min(reply.len(), priorities.len()) { counts.insert(priorities[i], reply_u64(reply[i])) }
+    counts
+}
+
+/// The workers connected to this queue. Empty on servers without
+/// `CLIENT LIST`, as some hosted ones are.
+pub fn Queue.workers(queue: Queue) -> Vec<WorkerInfo> needs { Redis } fails { Error } {
+    let replies = match try Redis.run_on_primaries(queue.connection, [.Str("CLIENT"), .Str("LIST")]) {
+        .Ok(replies) => replies,
+        .Err(.Redis(.Server(_))) => return [],
+        .Err(e) => fail e,
+    }
+    // A worker shows up on whichever nodes it talks to; the fullest list wins.
+    let best: Vec<WorkerInfo> = []
+    for reply in replies {
+        let workers = workers_in(reply_text(reply) ?? "", queue.keys)
+        if workers.len() > best.len() { best = workers }
+    }
+    best
+}
+
+priv fn workers_in(list: str, keys: Keys) -> Vec<WorkerInfo> {
+    let unnamed = keys.client_name("")
+    let named = keys.client_name(":w:")
+    let workers: Vec<WorkerInfo> = []
+    for line in list.lines() {
+        let fields: Map<str, str> = Map.new()
+        for pair in line.split(" ") {
+            let at = pair.find("=") ?? continue
+            fields.insert(pair[0..at].clone(), pair[at + 1..pair.len()].clone())
+        }
+        let client = field(fields, "name")
+        if client == unnamed {
+            workers.push(WorkerInfo { name: "", fields })
+        } else if client.starts_with(named) {
+            workers.push(WorkerInfo { name: client[named.len()..client.len()].clone(), fields })
+        }
+    }
+    workers
+}
+
+/// Settings and state that apply to the whole queue.
+pub fn Queue.meta(queue: Queue) -> QueueMeta needs { Redis } fails { Error } {
+    let key = queue.keys.key("meta")
+    let fields = reply_hash(Redis.run(queue.connection, key, [.Str("HGETALL"), text_arg(key)])?)
+    let rate_limit: Option<RateLimit> = match (field_u64(fields, "max"), field_u64(fields, "duration")) {
+        (.Some(max), .Some(duration_ms)) => .Some(RateLimit { max, duration_ms }),
+        _ => .None,
+    }
+    let known: Vec<str> = ["concurrency", "max", "duration", "opts.maxLenEvents", "paused"]
+    let other: Map<str, str> = Map.new()
+    for name in fields.keys_view() {
+        if !known.contains(name) { other.insert(name.clone(), field(fields, name)) }
+    }
+    QueueMeta {
+        concurrency: field_u64(fields, "concurrency")
+        rate_limit
+        max_event_count: field_u64(fields, "opts.maxLenEvents")
+        paused: field(fields, "paused") == "1"
+        other
+    }
+}
+
+/// Which library last opened the queue, such as `bullmq:5.70.0`.
+pub fn Queue.version(queue: Queue) -> str needs { Redis } fails { Error } { field(queue.meta()?.other, "library") }
+
+/// Whether as many jobs are active as the global concurrency allows.
+pub fn Queue.is_maxed(queue: Queue) -> bool needs { Redis } fails { Error } {
+    run_script(queue.connection, SCRIPT_IS_MAXED, keys_of(queue.keys, ["meta", "active"]), [])? == .Int(1)
+}
+
+/// Jobs finished per minute, recorded by workers with
+/// [[WorkerOptions.metrics_points]]. `state` is `.Completed` or `.Failed`.
+pub fn Queue.metrics(queue: Queue, state: JobState, range: Range = Range {}) -> Metrics needs { Redis } fails { Error } {
+    if !(state is .Completed | .Failed) { fail .InvalidConfig("Only completed and failed jobs have metrics") }
+    let name = "metrics:${state.key()}"
+    let parts = reply_items(run_script(queue.connection, SCRIPT_GET_METRICS, keys_of(queue.keys, [name, "$name:data"]), [.Int(range.first), .Int(range.last)])?)
+    if parts.len() < 3 { return Metrics {} }
+    let summary = reply_items(parts[0].clone())
+    if summary.len() < 3 { return Metrics {} }
+    Metrics {
+        total: reply_u64(summary[0])
+        previous_timestamp_ms: reply_u64(summary[1])
+        previous_total: reply_u64(summary[2])
+        data: [reply_u64(point) for point in reply_items(parts[1].clone())]
+        data_points: reply_u64(parts[2])
+    }
+}
+
+priv fn prometheus_label(name: str, value: str) -> str {
+    let escaped = value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+    "$name=\"$escaped\""
+}
+
+/// Job counts in the Prometheus text format, with extra `(name, value)` labels.
+pub fn Queue.prometheus_metrics(queue: Queue, labels: [(str, str)] = []) -> str needs { Redis } fails { Error } {
+    let counts = queue.counts()?
+    let name = prometheus_label("queue", queue.name)
+    let extra = ""
+    for (label, value) in labels { extra.push(", ${prometheus_label(label, value)}") }
+    let lines: Vec<str> = [
+        "# HELP bullmq_job_count Number of jobs in the queue by state",
+        "# TYPE bullmq_job_count gauge",
+    ]
+    for state in LISTED_STATES {
+        let label = if state is .Waiting { "waiting" } else { state.key() }
+        lines.push("bullmq_job_count{$name, state=\"$label\"$extra} ${counts.get(state)}")
+    }
+    for state in [JobState.Completed, JobState.Failed] {
+        let metric = "bullmq_job_${state.key()}_total"
+        lines.push("# HELP $metric Total number of ${state.key()} jobs")
+        lines.push("# TYPE $metric counter")
+        lines.push("$metric{$name$extra} ${queue.metrics(state)?.total}")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Lists the children of a parent job, with their jobs.
+pub fn Queue.children(queue: Queue, parent_id: str, kind: ChildKind = .Processed, range: Range = Range {}) -> ChildPage needs { Redis } fails { Error } {
+    let suffix = match kind { .Processed => "processed", .Pending => "dependencies" }
+    paginate_children(queue.connection, "${queue.keys.job(parent_id)}:$suffix", range)?
+}
+
+/// Reads a hash of processed children or a set of pending ones.
+priv fn paginate_children(connection: Connection, key: str, range: Range) -> ChildPage needs { Redis } fails { Error } {
+    let page = ChildPage {}
+    let cursor: str = "0"
+    let offset: u64 = 0
+    loop {
+        let parts = reply_items(run_script(connection, SCRIPT_PAGINATE, [key.clone()], [
+            .Int(range.first + page.children.len().to_i64()),
+            .Int(range.last),
+            text_arg(cursor),
+            .Uint(offset),
+            .Uint(5),
+            .Str("1"),
+        ])?)
+        if parts.len() < 5 { break }
+        cursor = reply_text(parts[0]) ?? "0"
+        offset = reply_u64(parts[1])
+        page.total = reply_u64(parts[3])
+        let items = reply_items(parts[2].clone())
+        let hashes = reply_items(parts[4].clone())
+        for i in 0..std.num.min(items.len(), hashes.len()) {
+            if child_at(connection, items[i], hashes[i]) is .Some(child) { page.children.push(child) }
+        }
+        let wanted = if range.last < 0 { u64.MAX } else { std.num.max(range.last - range.first + 1, 0).to_u64() }
+        if cursor == "0" || page.children.len() >= wanted { break }
+    }
+    page
+}
+
+/// A hash entry comes as `[key, value]`, a set member as just the key.
+priv fn child_at(connection: Connection, item: redis.Value, hash: redis.Value) -> Option<Child> {
+    let (key, value): (str, Option<std.json.Value>) = match item {
+        .Array(pair) if pair.len() == 2 => {
+            (reply_text(pair[0]) ?? "", (try std.json.Value.parse(reply_text(pair[1]) ?? "")).ok())
+        }
+        _ => (reply_text(item) ?? "", .None),
+    }
+    let parts = split_job_key(key) ?? return .None
+    let keys = Keys { prefix: parts.prefix.clone(), name: parts.queue.clone() }
+    .Some(Child { job: job_from_hash(connection, keys, parts.id, reply_hash(hash)), key, value })
+}
+
+/// See [[Job.children_values]].
+pub fn Queue.children_values(queue: Queue, id: str) -> Map<str, std.json.Value> needs { Redis } fails { Error } {
+    children_values(queue.connection, queue.keys, id)?
+}
+
+/// See [[Job.ignored_failures]].
+pub fn Queue.ignored_failures(queue: Queue, id: str) -> Map<str, str> needs { Redis } fails { Error } {
+    ignored_failures(queue.connection, queue.keys, id)?
+}
+
+pub fn Queue.dependency_counts(queue: Queue, id: str) -> DependencyCounts needs { Redis } fails { Error } {
+    dependency_counts(queue.connection, queue.keys, id)?
+}
+
+/// See [[Job.pending_children]].
+pub fn Queue.pending_children(queue: Queue, id: str) -> Vec<str> needs { Redis } fails { Error } {
+    pending_children(queue.connection, queue.keys, id)?
+}
+
+/// See [[Job.remove_child_dependency]].
+pub fn Queue.remove_child_dependency(queue: Queue, id: str, parent_key: str) -> bool needs { Redis } fails { Error } {
+    remove_child_dependency(queue.connection, queue.keys, id, parent_key)?
+}
+
+/// Removes a job together with its children.
+///
+/// Returns `false` when it or one of them is being processed. A job that does
+/// not exist counts as removed. Jobs made by a scheduler cannot be removed one
+/// by one; use [[Queue.remove_scheduler]].
+pub fn Queue.remove(queue: Queue, id: str) -> bool needs { Redis } fails { Error } {
+    remove_job(queue.connection, queue.keys, id, true)?
+}
+
+/// [[Queue.remove]], but the children stay and lose their parent.
+pub fn Queue.remove_without_children(queue: Queue, id: str) -> bool needs { Redis } fails { Error } {
+    remove_job(queue.connection, queue.keys, id, false)?
+}
+
+/// Removes the children of a job that are neither finished nor running.
+pub fn Queue.remove_pending_children(queue: Queue, id: str) needs { Redis } fails { Error } {
+    let keys = [queue.keys.job(id), queue.keys.key("meta")]
+    let _ = run_script(queue.connection, SCRIPT_REMOVE_UNPROCESSED_CHILDREN, keys, [.Str(key_prefix(queue.keys)), text_arg(id)])?
+}
+
+@derive(Copy)
+pub struct CleanOptions {
+    /// Leave jobs alone that are younger than this.
+    pub grace_ms: u64 = 0
+    /// Most jobs to remove, or zero for all.
+    pub limit: u64 = 0
+}
+
+/// Removes jobs in `state` and returns their ids, except for those running.
+pub fn Queue.clean(queue: Queue, state: JobState, options: CleanOptions = CleanOptions {}) -> Vec<str> needs { Redis, std.sys.Clock } fails { Error } {
+    if state is .WaitingChildren | .Unknown { fail .InvalidConfig("Cannot clean ${state.key()} jobs") }
+    let limit = options.limit
+    let before = now_ms().saturating_sub(options.grace_ms)
+    let batch = if limit == 0 { 10_000 } else { std.num.min(limit, 10_000) }
+    let removed: Vec<str> = []
+    loop {
+        let ids = reply_texts(run_script(queue.connection, SCRIPT_CLEAN_JOBS_IN_SET, keys_of(queue.keys, [state.key(), "events", "repeat"]), [
+            .Str(key_prefix(queue.keys)),
+            .Uint(before),
+            .Uint(batch),
+            .Str(state.key()),
+        ])?)
+        let count = ids.len()
+        removed.append_move(ids)
+        if count < batch || (limit > 0 && removed.len() >= limit) { break }
+    }
+    removed
+}
+
+@derive(Copy)
+pub struct DrainOptions {
+    /// Remove delayed jobs too.
+    pub delayed: bool = false
+}
+
+/// Removes all waiting jobs.
+pub fn Queue.drain(queue: Queue, options: DrainOptions = DrainOptions {}) needs { Redis } fails { Error } {
+    let keys = keys_of(queue.keys, ["wait", "paused", "delayed", "prioritized", "repeat"])
+    let _ = run_script(queue.connection, SCRIPT_DRAIN, keys, [.Str(key_prefix(queue.keys)), flag_arg(options.delayed)])?
+}
+
+@derive(Copy)
+pub struct RetryJobsOptions {
+    /// Only jobs that finished before this time. Defaults to now.
+    pub before_ms: u64 = 0
+    /// How many jobs to move at a time.
+    pub batch: u64 = 1000
+}
+
+/// Queues all finished jobs again, either the `.Failed` or the `.Completed`.
+pub fn Queue.retry_jobs(queue: Queue, state: JobState = .Failed, options: RetryJobsOptions = RetryJobsOptions {}) needs { Redis, std.sys.Clock } fails { Error } {
+    if !(state is .Failed | .Completed) { fail .InvalidConfig("Only failed or completed jobs can be retried") }
+    move_all_to_wait(queue, state, number_or(options.before_ms, now_ms()), options.batch)?
+}
+
+/// Runs every delayed job as soon as possible, moving `batch` at a time.
+pub fn Queue.promote_jobs(queue: Queue, batch: u64 = 1000) needs { Redis } fails { Error } {
+    move_all_to_wait(queue, .Delayed, MAX_SAFE_INTEGER, batch)?
+}
+
+/// The largest integer every BullMQ client can represent exactly.
+priv const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991
+
+priv fn move_all_to_wait(queue: Queue, state: JobState, before_ms: u64, batch: u64) needs { Redis } fails { Error } {
+    let keys: Vec<str> = [key_prefix(queue.keys)]
+    keys.append_move(keys_of(queue.keys, ["events", state.key(), "wait", "paused", "meta", "active", "marker"]))
+    while run_script(queue.connection, SCRIPT_MOVE_JOBS_TO_WAIT, keys, [.Uint(batch), .Uint(before_ms), .Str(state.key())])? == .Int(1) {}
+}
+
+/// Keeps workers from taking jobs for this long.
+pub fn Queue.rate_limit(queue: Queue, duration_ms: u64) needs { Redis } fails { Error } {
+    let key = queue.keys.key("limiter")
+    let _ = Redis.run(queue.connection, key, [.Str("SET"), text_arg(key), .Uint(MAX_SAFE_INTEGER), .Str("PX"), .Uint(duration_ms)])?
+}
+
+/// Ends a rate limit early. Returns whether there was one.
+pub fn Queue.remove_rate_limit(queue: Queue) -> bool needs { Redis } fails { Error } {
+    let key = queue.keys.key("limiter")
+    Redis.run(queue.connection, key, [.Str("DEL"), text_arg(key)])? != .Int(0)
+}
+
+/// Milliseconds until the rate limit ends, or zero without one. With `max`,
+/// also zero while fewer jobs than that have run.
+pub fn Queue.rate_limit_ttl(queue: Queue, max: u64 = 0) -> u64 needs { Redis } fails { Error } {
+    reply_u64(run_script(queue.connection, SCRIPT_GET_RATE_LIMIT_TTL, keys_of(queue.keys, ["limiter", "meta"]), [.Uint(max)])?)
+}
+
+priv fn change_meta(queue: Queue, verb: str, move args: Vec<redis.Arg>) needs { Redis } fails { Error } {
+    let key = queue.keys.key("meta")
+    let command: Vec<redis.Arg> = [text_arg(verb), text_arg(key)]
+    command.append_move(move args)
+    let _ = Redis.run(queue.connection, key, command)?
+}
+
+/// Limits how many jobs run at once across all workers. [[Queue.meta]] tells
+/// the current limit.
+pub fn Queue.set_global_concurrency(queue: Queue, concurrency: u64) needs { Redis } fails { Error } {
+    change_meta(queue, "HSET", [.Str("concurrency"), .Uint(concurrency)])?
+}
+
+pub fn Queue.remove_global_concurrency(queue: Queue) needs { Redis } fails { Error } {
+    change_meta(queue, "HDEL", [.Str("concurrency")])?
+}
+
+/// Limits how many jobs start in each period across all workers.
+pub fn Queue.set_global_rate_limit(queue: Queue, limit: RateLimit) needs { Redis } fails { Error } {
+    change_meta(queue, "HSET", [.Str("max"), .Uint(limit.max), .Str("duration"), .Uint(limit.duration_ms)])?
+}
+
+pub fn Queue.remove_global_rate_limit(queue: Queue) needs { Redis } fails { Error } {
+    change_meta(queue, "HDEL", [.Str("max"), .Str("duration")])?
+}
+
+/// The job that currently holds a deduplication id.
+pub fn Queue.deduplication_job_id(queue: Queue, id: str) -> Option<str> needs { Redis } fails { Error } {
+    let key = deduplication_key(queue.keys, id)
+    reply_text(Redis.run(queue.connection, key, [.Str("GET"), text_arg(key)])?)
+}
+
+/// Lets the next job with this deduplication id through. With `job_id`, only if
+/// that job holds it. Returns whether anything changed.
+pub fn Queue.remove_deduplication(queue: Queue, id: str, job_id: str = "") -> bool needs { Redis } fails { Error } {
+    let key = deduplication_key(queue.keys, id)
+    if job_id.is_empty() { return Redis.run(queue.connection, key, [.Str("DEL"), text_arg(key)])? == .Int(1) }
+    run_script(queue.connection, SCRIPT_REMOVE_DEDUPLICATION_KEY, [key], [text_arg(job_id)])? == .Int(1)
+}
+
+pub fn Queue.job_logs(queue: Queue, id: str, range: Range = Range {}) -> JobLogs needs { Redis } fails { Error } {
+    job_logs(queue.connection, queue.keys, id, range)?
+}
+
+/// Stores a job's progress without reading the job first.
+pub fn Queue.update_job_progress<T: std.Json>(queue: Queue, id: str, progress: T) needs { Redis } fails { Error } {
+    update_progress(queue.connection, queue.keys, id, std.json.encode(progress))?
+}
+
+/// Shortens the event stream to about `max` events and returns how many went.
+pub fn Queue.trim_events(queue: Queue, max: u64) -> u64 needs { Redis } fails { Error } {
+    let key = queue.keys.key("events")
+    reply_u64(Redis.run(queue.connection, key, [.Str("XTRIM"), text_arg(key), .Str("MAXLEN"), .Str("~"), .Uint(max)])?)
+}
+
+@derive(Copy)
+pub struct ObliterateOptions {
+    /// Go ahead even while jobs are running.
+    pub force: bool = false
+    /// How many jobs to delete at a time.
+    pub batch: u64 = 1000
+}
+
+/// Pauses the queue and deletes it with everything in it.
+pub fn Queue.obliterate(queue: Queue, options: ObliterateOptions = ObliterateOptions {}) needs { Redis } fails { Error } {
+    queue.pause()?
+    let keys = [queue.keys.key("meta"), key_prefix(queue.keys)]
+    loop {
+        let code = reply_i64(run_script(queue.connection, SCRIPT_OBLITERATE, keys, [.Uint(options.batch), flag_arg(options.force)])?) ?? 0
+        if code == -2 { fail .Script { code, message: "Cannot obliterate a queue with active jobs" } }
+        if code < 0 { fail .Script { code, message: "Cannot obliterate a queue that is not paused" } }
+        if code == 0 { break }
+    }
+}

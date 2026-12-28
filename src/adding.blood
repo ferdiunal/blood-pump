@@ -1,0 +1,126 @@
+/// Building the commands that add jobs, for [[Queue]] and [[FlowProducer]].
+namespace bullmq
+
+/// A job on its way into Redis.
+priv struct NewJob {
+    priv name: str
+    /// Encoded JSON.
+    priv data: str
+    /// With the queue's defaults applied.
+    priv options: JobOptions
+    priv timestamp_ms: u64
+}
+
+/// Which script a job is added with.
+@derive(Copy, Eq)
+priv enum AddKind {
+    Standard
+    Delayed
+    Prioritized
+    /// Starts out waiting for its children.
+    Parent
+}
+
+priv fn add_kind(options: JobOptions) -> AddKind {
+    if options.delay_ms > 0 { return .Delayed }
+    if options.priority > 0 { return .Prioritized }
+    .Standard
+}
+
+priv fn add_script(kind: AddKind) -> Script {
+    match kind {
+        .Standard => SCRIPT_ADD_STANDARD_JOB,
+        .Delayed => SCRIPT_ADD_DELAYED_JOB,
+        .Prioritized => SCRIPT_ADD_PRIORITIZED_JOB,
+        .Parent => SCRIPT_ADD_PARENT_JOB,
+    }
+}
+
+priv fn add_keys(keys: Keys, kind: AddKind) -> Vec<str> {
+    match kind {
+        .Standard => keys_of(keys, ["wait", "paused", "meta", "id", "completed", "delayed", "active", "events", "marker"]),
+        .Delayed => keys_of(keys, ["marker", "meta", "id", "delayed", "completed", "events"]),
+        .Prioritized => keys_of(keys, ["marker", "meta", "id", "prioritized", "delayed", "completed", "active", "events", "pc"]),
+        .Parent => keys_of(keys, ["meta", "id", "delayed", "waiting-children", "completed", "events"]),
+    }
+}
+
+/// The metadata argument that every script adding a job unpacks.
+///
+/// `defer_parent` keeps the parent from being released by this child, because
+/// more of its children are about to be added.
+priv fn pack_new_job(keys: Keys, job: NewJob, defer_parent: bool) -> redis.Arg fails { Error } {
+    let options = job.options
+    let w = msgpack.Writer.new()
+    w.write_array_len(if defer_parent { 10 } else { 9 })
+    pack_str(mut w, key_prefix(keys))
+    pack_str(mut w, options.job_id)
+    pack_str(mut w, job.name)
+    w.write_uint64(job.timestamp_ms)
+    if options.parent.id.is_empty() {
+        w.write_nil()
+        w.write_nil()
+        w.write_nil()
+    } else {
+        let queue_key = parent_queue_key(keys.prefix, options.parent.queue)?
+        let parent_key = "$queue_key:${options.parent.id}"
+        pack_str(mut w, parent_key)
+        pack_str(mut w, "$parent_key:dependencies")
+        let policy = child_failure_key(options.on_failure)
+        w.write_map_len(if policy.is_empty() { 2 } else { 3 })
+        pack_str(mut w, "id")
+        pack_str(mut w, options.parent.id)
+        pack_str(mut w, "queueKey")
+        pack_str(mut w, queue_key)
+        if !policy.is_empty() {
+            pack_str(mut w, policy)
+            w.write_bool(true)
+        }
+    }
+    pack_optional(mut w, options.repeat_job_key)
+    let deduplication = options.deduplication.id
+    pack_optional(mut w, if deduplication.is_empty() { "" } else { deduplication_key(keys, deduplication) })
+    if defer_parent { pack_str(mut w, "1") }
+    .Bytes(w.finish())
+}
+
+priv fn deduplication_key(keys: Keys, id: str) -> str { keys.key("de:$id") }
+
+priv fn add_args(keys: Keys, job: NewJob, defer_parent: bool = false) -> Vec<redis.Arg> fails { Error } {
+    [pack_new_job(keys, job, defer_parent)?, text_arg(job.data), packed_options(job.options)]
+}
+
+/// The id a script gave the job, or its error.
+priv fn added_id(reply: redis.Value) -> str fails { Error } {
+    if reply is .Int(code) {
+        if code < 0 { fail Error.from_script_code(code) }
+    }
+    reply_text(reply) ?? fail .Redis(.TypeMismatch { expected: "a job id", got: reply.type_name() })
+}
+
+/// What a freshly added job looks like, without reading it back.
+priv fn added_job(connection: Connection, keys: Keys, id: str, job: NewJob) -> Job {
+    let options = job.options
+    let parent: Option<ParentKey> = if options.parent.id.is_empty() {
+        .None
+    } else {
+        .Some(ParentKey {
+            queue_key: (try parent_queue_key(keys.prefix, options.parent.queue)).ok() ?? ""
+            id: options.parent.id.clone()
+        })
+    }
+    Job {
+        id: id.clone()
+        name: job.name.clone()
+        data: json_or_null(job.data)
+        options: options.clone()
+        timestamp_ms: job.timestamp_ms
+        delay_ms: options.delay_ms
+        parent_key: match parent { .Some(p) => "${p.queue_key}:${p.id}", .None => "" }
+        parent
+        repeat_job_key: options.repeat_job_key.clone()
+        deduplication_id: options.deduplication.id.clone()
+        connection
+        keys: keys.clone()
+    }
+}

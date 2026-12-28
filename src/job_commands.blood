@@ -1,0 +1,124 @@
+/// Commands about a single job, shared by [[Job]] and [[Queue]].
+namespace bullmq
+
+/// A slice of a list, first to last inclusive. Negative positions count from
+/// the end.
+@derive(Copy, Eq, Show)
+pub struct Range {
+    pub first: i64 = 0
+    pub last: i64 = -1
+    pub ascending: bool = true
+}
+
+priv fn flag_arg(flag: bool) -> redis.Arg { .Str(if flag { "1" } else { "0" }) }
+
+/// The error for a negative reply about job `id`, naming what was wrong.
+priv fn job_error(code: i64, id: str, state: str) -> Error {
+    match ScriptCode.from_code(code) {
+        .JobMissing => .JobNotFound(id.clone()),
+        .LockMissing => .JobLockMissing(id.clone()),
+        .NotInState if !state.is_empty() => .JobNotInState { id: id.clone(), state: state.clone() },
+        _ => Error.from_script_code(code),
+    }
+}
+
+priv fn check_reply(reply: redis.Value, id: str, state: str) fails { Error } {
+    if reply is .Int(code) {
+        if code < 0 { fail job_error(code, id, state) }
+    }
+}
+
+priv fn job_state(connection: Connection, keys: Keys, id: str) -> JobState needs { Redis } fails { Error } {
+    let places = keys_of(keys, ["completed", "failed", "delayed", "active", "wait", "paused", "waiting-children", "prioritized"])
+    JobState.parse(reply_text(run_script(connection, SCRIPT_GET_STATE, places, [text_arg(id)])?) ?? "")
+}
+
+priv fn json_values(texts: Map<str, str>) -> Map<str, std.json.Value> {
+    let values: Map<str, std.json.Value> = Map.new()
+    for key in texts.keys_view() { values.insert(key.clone(), json_or_text(field(texts, key))) }
+    values
+}
+
+priv fn children_values(connection: Connection, keys: Keys, id: str) -> Map<str, std.json.Value> needs { Redis } fails { Error } {
+    let key = "${keys.job(id)}:processed"
+    json_values(reply_hash(Redis.run(connection, key, [.Str("HGETALL"), text_arg(key)])?))
+}
+
+priv fn ignored_failures(connection: Connection, keys: Keys, id: str) -> Map<str, str> needs { Redis } fails { Error } {
+    let key = "${keys.job(id)}:failed"
+    reply_hash(Redis.run(connection, key, [.Str("HGETALL"), text_arg(key)])?)
+}
+
+priv fn pending_children(connection: Connection, keys: Keys, id: str) -> Vec<str> needs { Redis } fails { Error } {
+    let key = "${keys.job(id)}:dependencies"
+    reply_texts(Redis.run(connection, key, [.Str("SMEMBERS"), text_arg(key)])?)
+}
+
+/// The reply in a pipeline slot, or its error.
+priv fn slot_reply(reply: Result<redis.Value, redis.ServerError>) -> redis.Value fails { Error } {
+    match reply {
+        .Ok(value) => value.clone(),
+        .Err(e) => fail .Redis(.Server(e.clone())),
+    }
+}
+
+priv fn dependency_counts(connection: Connection, keys: Keys, id: str) -> DependencyCounts needs { Redis } fails { Error } {
+    let key = keys.job(id)
+    let replies = Redis.run_all(connection, key, [
+        [.Str("HLEN"), .Str("$key:processed")],
+        [.Str("SCARD"), .Str("$key:dependencies")],
+        [.Str("HLEN"), .Str("$key:failed")],
+        [.Str("ZCARD"), .Str("$key:unsuccessful")],
+    ], false)?
+    DependencyCounts {
+        processed: reply_u64(slot_reply(replies[0])?)
+        unprocessed: reply_u64(slot_reply(replies[1])?)
+        ignored: reply_u64(slot_reply(replies[2])?)
+        failed: reply_u64(slot_reply(replies[3])?)
+    }
+}
+
+/// The next cursor and the items of a `SCAN` family reply.
+priv fn scan_reply(reply: Result<redis.Value, redis.ServerError>) -> (u64, redis.Value) fails { Error } {
+    let parts = reply_items(slot_reply(reply)?)
+    if parts.len() != 2 { return (0, .Null) }
+    (reply_u64(parts[0]), parts[1].clone())
+}
+
+priv fn remove_child_dependency(connection: Connection, keys: Keys, id: str, parent_key: str) -> bool needs { Redis } fails { Error } {
+    let reply = run_script(connection, SCRIPT_REMOVE_CHILD_DEPENDENCY, [key_prefix(keys)], [.Str(keys.job(id)), text_arg(parent_key)])?
+    if reply == .Int(-5) { fail .JobNotFound(parent_key.clone()) }
+    check_reply(reply, id, "")?
+    reply == .Int(0)
+}
+
+priv fn update_progress(connection: Connection, keys: Keys, id: str, progress: str) needs { Redis } fails { Error } {
+    let reply = run_script(connection, SCRIPT_UPDATE_PROGRESS, [keys.job(id), keys.key("events"), keys.key("meta")], [text_arg(id), text_arg(progress)])?
+    check_reply(reply, id, "")?
+}
+
+priv fn add_log(connection: Connection, keys: Keys, id: str, line: str, keep: u64) -> u64 needs { Redis } fails { Error } {
+    let key = keys.job(id)
+    let limit = if keep > 0 { "$keep" } else { "" }
+    let reply = run_script(connection, SCRIPT_ADD_LOG, [key.clone(), "$key:logs"], [text_arg(id), text_arg(line), .Str(limit)])?
+    check_reply(reply, id, "")?
+    reply_u64(reply)
+}
+
+priv fn job_logs(connection: Connection, keys: Keys, id: str, range: Range) -> JobLogs needs { Redis } fails { Error } {
+    let key = "${keys.job(id)}:logs"
+    let (first, last) = if range.ascending { (range.first, range.last) } else { (-(range.last + 1), -(range.first + 1)) }
+    let replies = Redis.run_all(connection, key, [
+        [.Str("LRANGE"), text_arg(key), .Int(first), .Int(last)],
+        [.Str("LLEN"), text_arg(key)],
+    ], false)?
+    let lines = reply_texts(slot_reply(replies[0])?)
+    if !range.ascending { lines.reverse() }
+    JobLogs { lines, count: reply_u64(slot_reply(replies[1])?) }
+}
+
+priv fn remove_job(connection: Connection, keys: Keys, id: str, children: bool) -> bool needs { Redis } fails { Error } {
+    let reply = run_script(connection, SCRIPT_REMOVE_JOB, [keys.job(id), keys.key("repeat")], [text_arg(id), flag_arg(children), .Str(key_prefix(keys))])?
+    check_reply(reply, id, "")?
+    reply == .Int(1)
+}

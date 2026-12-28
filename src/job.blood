@@ -1,0 +1,345 @@
+namespace bullmq
+
+/// A job as it was when read from Redis or handed to a processor.
+///
+/// Its fields do not follow later changes made elsewhere; read it again with
+/// [[Queue.job]] for that.
+pub struct Job {
+    pub id: str = ""
+    pub name: str = ""
+    pub data: std.json.Value = .Null
+    pub options: JobOptions = JobOptions {}
+    pub progress: std.json.Value = .Null
+    /// Attempts that ended in success or failure.
+    pub attempts_made: u64 = 0
+    /// Attempts begun, including those that moved the job away or stalled.
+    pub attempts_started: u64 = 0
+    pub stalled_count: u64 = 0
+    pub timestamp_ms: u64 = 0
+    pub delay_ms: u64 = 0
+    pub processed_on_ms: Option<u64> = .None
+    pub finished_on_ms: Option<u64> = .None
+    pub failed_reason: str = ""
+    /// The error of each failed attempt, oldest first.
+    pub stacktrace: Vec<str> = []
+    pub return_value: std.json.Value = .Null
+    pub parent: Option<ParentKey> = .None
+    /// The parent's job key, `{prefix}:{queue}:{id}`.
+    pub parent_key: str = ""
+    /// The name of the worker that last took the job.
+    pub processed_by: str = ""
+    /// The scheduler that made this job.
+    pub repeat_job_key: str = ""
+    pub deduplication_id: str = ""
+    /// Why the job will fail without running, set when a child failed.
+    pub deferred_failure: str = ""
+    priv connection: Connection
+    priv keys: Keys
+    /// The lock held while a worker processes the job; empty otherwise.
+    priv token: str = ""
+    priv lock_ms: u64 = 0
+    priv discarded: bool = false
+}
+
+priv fn json_or_null(text: str) -> std.json.Value {
+    if text.is_empty() { return .Null }
+    (try std.json.Value.parse(text)).ok() ?? .Null
+}
+
+/// Return values are JSON, except when another client stored plain text.
+priv fn json_or_text(text: str) -> std.json.Value {
+    (try std.json.Value.parse(text)).ok() ?? json_str(text)
+}
+
+priv fn field(fields: Map<str, str>, name: str) -> str { fields.lookup_str(name) ?? "" }
+
+priv fn field_u64(fields: Map<str, str>, name: str) -> Option<u64> {
+    (try std.num.parse_u64(field(fields, name))).ok()
+}
+
+priv fn parent_at(text: str) -> Option<ParentKey> {
+    let value = json_or_null(text)
+    let id = text_at(value, "id")
+    if id.is_empty() { return .None }
+    .Some(ParentKey { queue_key: text_at(value, "queueKey"), id })
+}
+
+priv fn stacktrace_at(text: str) -> Vec<str> {
+    let .List(items) = json_or_null(text) else { return [] }
+    let lines: Vec<str> = []
+    for i in 0..items.len() {
+        if items[i].as_str() is .Some(line) { lines.push(line) }
+    }
+    lines
+}
+
+/// Builds a job from its Redis hash.
+priv fn job_from_hash(connection: Connection, keys: Keys, id: str, fields: Map<str, str>) -> Job {
+    let options = options_from_json(json_or_null(field(fields, "opts")))
+    Job {
+        id: id.clone()
+        name: field(fields, "name")
+        data: json_or_null(field(fields, "data"))
+        progress: json_or_null(field(fields, "progress"))
+        // Clients before BullMQ 5 wrote the long name.
+        attempts_made: field_u64(fields, "atm") ?? field_u64(fields, "attemptsMade") ?? 0
+        attempts_started: field_u64(fields, "ats") ?? 0
+        stalled_count: field_u64(fields, "stc") ?? 0
+        timestamp_ms: field_u64(fields, "timestamp") ?? 0
+        delay_ms: field_u64(fields, "delay") ?? options.delay_ms
+        processed_on_ms: field_u64(fields, "processedOn")
+        finished_on_ms: field_u64(fields, "finishedOn")
+        failed_reason: field(fields, "failedReason")
+        stacktrace: stacktrace_at(field(fields, "stacktrace"))
+        return_value: json_or_text(field(fields, "returnvalue"))
+        parent: parent_at(field(fields, "parent"))
+        parent_key: field(fields, "parentKey")
+        processed_by: field(fields, "pb")
+        repeat_job_key: field(fields, "rjk")
+        deduplication_id: field(fields, "deid")
+        deferred_failure: field(fields, "defa")
+        options
+        connection
+        keys: keys.clone()
+    }
+}
+
+priv fn fetch_job(connection: Connection, keys: Keys, id: str) -> Option<Job> needs { Redis } fails { Error } {
+    let key = keys.job(id)
+    let fields = reply_hash(Redis.run(connection, key, [.Str("HGETALL"), text_arg(key)])?)
+    if fields.is_empty() { return .None }
+    .Some(job_from_hash(connection, keys, id, fields))
+}
+
+/// Encodes any `std.Json` type for places that take a `std.json.Value`, such as
+/// a processor's result or [[FlowJob.data]].
+pub fn json<T: std.Json>(value: T) -> std.json.Value { json_or_null(std.json.encode(value)) }
+
+/// The job's data as a typed value.
+pub fn Job.decode<T: std.Json>(job: Job) -> T fails { Error } {
+    try { std.json.decode<T>(job.data.encode())? } catch { e => fail .Json("$e") }
+}
+
+/// The Redis key of the job, which flows use to name children.
+pub fn Job.key(job: Job) -> str { job.keys.job(job.id) }
+
+pub fn Job.queue_name(job: Job) -> str { job.keys.name.clone() }
+
+/// `{prefix}:{queue}`, as [[Parent.queue]] takes it.
+pub fn Job.queue_key(job: Job) -> str { job.keys.base() }
+
+/// Makes the current attempt the last one should it fail.
+pub fn Job.discard(mut job: Job) { job.discarded = true }
+
+pub fn Job.is_discarded(job: Job) -> bool { job.discarded }
+
+pub fn Job.state(job: Job) -> JobState needs { Redis } fails { Error } { job_state(job.connection, job.keys, job.id)? }
+
+pub fn Job.is_waiting(job: Job) -> bool needs { Redis } fails { Error } { job.state()? is .Waiting }
+
+pub fn Job.is_active(job: Job) -> bool needs { Redis } fails { Error } { job.state()? is .Active }
+
+pub fn Job.is_delayed(job: Job) -> bool needs { Redis } fails { Error } { job.state()? is .Delayed }
+
+pub fn Job.is_completed(job: Job) -> bool needs { Redis } fails { Error } { job.state()? is .Completed }
+
+pub fn Job.is_failed(job: Job) -> bool needs { Redis } fails { Error } { job.state()? is .Failed }
+
+pub fn Job.is_waiting_children(job: Job) -> bool needs { Redis } fails { Error } { job.state()? is .WaitingChildren }
+
+/// Return values of the children that completed, by job key.
+pub fn Job.children_values(job: Job) -> Map<str, std.json.Value> needs { Redis } fails { Error } {
+    children_values(job.connection, job.keys, job.id)?
+}
+
+/// Failure reasons of children with [[ChildFailure.IgnoreDependency]] or
+/// [[ChildFailure.ContinueParent]], by job key.
+pub fn Job.ignored_failures(job: Job) -> Map<str, str> needs { Redis } fails { Error } {
+    ignored_failures(job.connection, job.keys, job.id)?
+}
+
+pub fn Job.dependency_counts(job: Job) -> DependencyCounts needs { Redis } fails { Error } {
+    dependency_counts(job.connection, job.keys, job.id)?
+}
+
+/// Job keys of the children still pending.
+pub fn Job.pending_children(job: Job) -> Vec<str> needs { Redis } fails { Error } {
+    pending_children(job.connection, job.keys, job.id)?
+}
+
+/// Where a scan continues. Start at zero and pass on what
+/// [[Job.scan_children]] returned.
+@derive(Copy)
+pub struct ScanOptions {
+    pub processed_cursor: u64 = 0
+    pub unprocessed_cursor: u64 = 0
+    /// Roughly how many children of each kind to read.
+    pub count: u64 = 20
+}
+
+/// Reads some of the children.
+pub fn Job.scan_children(job: Job, options: ScanOptions = ScanOptions {}) -> DependencyScan needs { Redis } fails { Error } {
+    let key = job.key()
+    let replies = Redis.run_all(job.connection, key, [
+        [.Str("HSCAN"), .Str("$key:processed"), .Uint(options.processed_cursor), .Str("COUNT"), .Uint(options.count)],
+        [.Str("SSCAN"), .Str("$key:dependencies"), .Uint(options.unprocessed_cursor), .Str("COUNT"), .Uint(options.count)],
+    ], false)?
+    let (next_processed_cursor, processed) = scan_reply(replies[0])?
+    let (next_unprocessed_cursor, unprocessed) = scan_reply(replies[1])?
+    DependencyScan {
+        processed: json_values(reply_hash(processed))
+        unprocessed: reply_texts(unprocessed)
+        next_processed_cursor
+        next_unprocessed_cursor
+    }
+}
+
+/// Stops the parent from waiting for this job, and lets it run if nothing else
+/// holds it back. Returns whether there was such a dependency.
+pub fn Job.remove_child_dependency(mut job: Job) -> bool needs { Redis } fails { Error } {
+    if job.parent_key.is_empty() { fail .InvalidConfig("Job ${job.id} has no parent") }
+    let removed = remove_child_dependency(job.connection, job.keys, job.id, job.parent_key)?
+    if removed {
+        job.parent = .None
+        job.parent_key = ""
+    }
+    removed
+}
+
+/// Waits, in a step of a processor, for children the job has added.
+///
+/// `child` limits that to one job key. On `true` the job has been moved and the
+/// processor must fail with [[Error.WaitingChildren]]; on `false` there is
+/// nothing to wait for.
+pub fn Job.move_to_waiting_children(job: Job, child: str = "") -> bool needs { Redis, std.sys.Clock } fails { Error } {
+    let k = job.keys
+    let key = job.key()
+    let keys = keys_of(k, ["active", "waiting-children"])
+    keys.append_move([key.clone(), "$key:dependencies", "$key:unsuccessful", k.key("stalled"), k.key("events")])
+    let args: Vec<redis.Arg> = [text_arg(job.token), text_arg(child), .Uint(now_ms()), text_arg(job.id), .Str(key_prefix(k))]
+    let code = reply_i64(run_script(job.connection, SCRIPT_MOVE_TO_WAITING_CHILDREN, keys, args)?) ?? 0
+    if code == -9 {
+        fail .Unrecoverable("Cannot complete job ${job.id} because it has at least one failed child. moveToWaitingChildren")
+    }
+    if code < 0 { fail job_error(code, job.id, "active") }
+    code == 0
+}
+
+/// Stores any JSON value as progress and tells [[QueueEvents]] listeners.
+///
+/// Inside a processor prefer [[JobContext.update_progress]], which also tells
+/// the worker's own listeners.
+pub fn Job.update_progress<T: std.Json>(mut job: Job, progress: T) needs { Redis } fails { Error } {
+    let text = std.json.encode(progress)
+    update_progress(job.connection, job.keys, job.id, text)?
+    job.progress = json_or_null(text)
+}
+
+pub fn Job.update_data<T: std.Json>(mut job: Job, data: T) needs { Redis } fails { Error } {
+    let text = std.json.encode(data)
+    let reply = run_script(job.connection, SCRIPT_UPDATE_DATA, [job.key()], [text_arg(text)])?
+    check_reply(reply, job.id, "")?
+    job.data = json_or_null(text)
+}
+
+/// Appends a line to the job's log and returns how many it now has.
+pub fn Job.log(job: Job, line: str) -> u64 needs { Redis } fails { Error } {
+    add_log(job.connection, job.keys, job.id, line, job.options.keep_logs)?
+}
+
+pub fn Job.logs(job: Job, range: Range = Range {}) -> JobLogs needs { Redis } fails { Error } {
+    job_logs(job.connection, job.keys, job.id, range)?
+}
+
+/// Deletes the job's log except for its `keep` newest lines.
+pub fn Job.clear_logs(job: Job, keep: u64 = 0) needs { Redis } fails { Error } {
+    let key = "${job.key()}:logs"
+    let command: Vec<redis.Arg> = if keep > 0 {
+        [.Str("LTRIM"), text_arg(key), .Int(-keep.to_i64()), .Int(-1)]
+    } else {
+        [.Str("DEL"), text_arg(key)]
+    }
+    let _ = Redis.run(job.connection, key, command)?
+}
+
+/// Queues a finished job again. `state` says whether it is `.Failed` or
+/// `.Completed`.
+pub fn Job.retry(mut job: Job, state: JobState = .Failed, options: RetryOptions = RetryOptions {}) needs { Redis } fails { Error } {
+    if !(state is .Failed | .Completed) { fail .InvalidConfig("Only failed or completed jobs can be retried") }
+    let keys: Vec<str> = [job.key(), job.keys.key("events")]
+    keys.append_move(keys_of(job.keys, [state.key(), "wait", "meta", "active", "marker", "prioritized", "pc"]))
+    let reply = run_script(job.connection, SCRIPT_REPROCESS_JOB, keys, [
+        text_arg(job.id),
+        .Str(if job.options.lifo { "RPUSH" } else { "LPUSH" }),
+        .Str(if state is .Failed { "failedReason" } else { "returnvalue" }),
+        .Str(state.key()),
+        flag_arg(options.reset_attempts_made),
+        flag_arg(options.reset_attempts_started),
+    ])?
+    check_reply(reply, job.id, state.key())?
+    job.failed_reason = ""
+    job.return_value = .Null
+    job.processed_on_ms = .None
+    job.finished_on_ms = .None
+    if options.reset_attempts_made { job.attempts_made = 0 }
+    if options.reset_attempts_started { job.attempts_started = 0 }
+}
+
+/// Runs a delayed job as soon as possible.
+pub fn Job.promote(mut job: Job) needs { Redis } fails { Error } {
+    let keys = keys_of(job.keys, ["delayed", "wait", "paused", "meta", "prioritized", "active", "pc", "events", "marker"])
+    let reply = run_script(job.connection, SCRIPT_PROMOTE, keys, [.Str(key_prefix(job.keys)), text_arg(job.id)])?
+    check_reply(reply, job.id, "delayed")?
+    job.delay_ms = 0
+}
+
+/// Gives a delayed job a new delay, counted from now.
+pub fn Job.change_delay(mut job: Job, delay_ms: u64) needs { Redis, std.sys.Clock } fails { Error } {
+    let reply = run_script(job.connection, SCRIPT_CHANGE_DELAY, keys_of(job.keys, ["delayed", "meta", "marker", "events"]), [
+        .Uint(delay_ms),
+        .Uint(now_ms()),
+        text_arg(job.id),
+        .Str(job.key()),
+    ])?
+    check_reply(reply, job.id, "delayed")?
+    job.delay_ms = delay_ms
+}
+
+@derive(Copy)
+pub struct PriorityOptions {
+    /// Run before waiting jobs of the same priority.
+    pub lifo: bool = false
+}
+
+/// Changes the priority of a job that has yet to run; zero is none.
+pub fn Job.change_priority(mut job: Job, priority: u64, options: PriorityOptions = PriorityOptions {}) needs { Redis } fails { Error } {
+    if priority > MAX_PRIORITY { fail .InvalidConfig("Priority should be between 0 and $MAX_PRIORITY") }
+    let keys = keys_of(job.keys, ["wait", "paused", "meta", "prioritized", "active", "pc", "marker"])
+    let reply = run_script(job.connection, SCRIPT_CHANGE_PRIORITY, keys, [
+        .Uint(priority),
+        .Str(key_prefix(job.keys)),
+        text_arg(job.id),
+        flag_arg(options.lifo),
+    ])?
+    check_reply(reply, job.id, "")?
+    job.options.priority = priority
+}
+
+/// Removes the job together with its children. Returns `false` when it or one
+/// of them is being processed.
+pub fn Job.remove(job: Job) -> bool needs { Redis } fails { Error } {
+    remove_job(job.connection, job.keys, job.id, true)?
+}
+
+/// [[Job.remove]], but the children stay and lose their parent.
+pub fn Job.remove_without_children(job: Job) -> bool needs { Redis } fails { Error } {
+    remove_job(job.connection, job.keys, job.id, false)?
+}
+
+/// Keeps a job taken with [[Worker.next_job]] from being considered stalled for
+/// another `duration_ms`.
+pub fn Job.extend_lock(job: Job, duration_ms: u64) needs { Redis } fails { Error } {
+    let keys = ["${job.key()}:lock", job.keys.key("stalled")]
+    let reply = run_script(job.connection, SCRIPT_EXTEND_LOCK, keys, [text_arg(job.token), .Uint(duration_ms), text_arg(job.id)])?
+    if reply != .Int(1) { fail .JobLockMissing(job.id.clone()) }
+}

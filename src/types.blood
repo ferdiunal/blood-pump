@@ -10,6 +10,9 @@ pub enum JobState {
     Completed
     Failed
     WaitingChildren
+    /// Waiting in a paused queue. Only for listing, counting and cleaning:
+    /// [[Job.state]] reports these jobs as `Waiting`.
+    Paused
     Unknown
 }
 
@@ -23,6 +26,7 @@ pub fn JobState.key(state: JobState) -> str {
         .Completed => "completed",
         .Failed => "failed",
         .WaitingChildren => "waiting-children",
+        .Paused => "paused",
         .Unknown => "unknown",
     }
 }
@@ -102,6 +106,25 @@ pub struct JobCounts {
     pub paused: u64 = 0
 }
 
+pub fn JobCounts.get(counts: JobCounts, state: JobState) -> u64 {
+    match state {
+        .Waiting => counts.waiting,
+        .Active => counts.active,
+        .Delayed => counts.delayed,
+        .Prioritized => counts.prioritized,
+        .Completed => counts.completed,
+        .Failed => counts.failed,
+        .WaitingChildren => counts.waiting_children,
+        .Paused => counts.paused,
+        .Unknown => 0,
+    }
+}
+
+/// Jobs that have yet to run.
+pub fn JobCounts.pending(counts: JobCounts) -> u64 {
+    counts.waiting + counts.paused + counts.delayed + counts.prioritized + counts.waiting_children
+}
+
 /// Jobs finished per minute, newest minute first.
 pub struct Metrics {
     /// Jobs counted since collection began.
@@ -132,13 +155,42 @@ pub struct DependencyCounts {
     pub failed: u64 = 0
 }
 
-/// One page of a parent's children, keyed by job key.
-pub struct Dependencies {
+/// One scan step over a parent's children.
+pub struct DependencyScan {
+    /// Return values by job key.
     pub processed: Map<str, std.json.Value>
+    /// Job keys of the children still pending.
     pub unprocessed: Vec<str>
     /// Zero once there are no more pages.
     pub next_processed_cursor: u64 = 0
     pub next_unprocessed_cursor: u64 = 0
+}
+
+/// Which of a parent's children to list.
+@derive(Copy, Eq, Show)
+pub enum ChildKind { Pending, Processed }
+
+pub struct Child {
+    /// `{prefix}:{queue}:{id}`.
+    pub key: str
+    /// What the child returned; `.None` while it is pending.
+    pub value: Option<std.json.Value>
+    /// Only `id` is filled in when the child has since been removed.
+    pub job: Job
+}
+
+pub struct ChildPage {
+    pub children: Vec<Child> = []
+    /// How many children of that kind there are in total.
+    pub total: u64 = 0
+}
+
+/// A connected worker, from any BullMQ client.
+pub struct WorkerInfo {
+    /// [[WorkerOptions.name]], or empty.
+    pub name: str
+    /// Everything `CLIENT LIST` says about it, such as `addr` and `age`.
+    pub fields: Map<str, str>
 }
 
 pub struct JobLogs {

@@ -45,9 +45,12 @@ priv fn run_script_checked(connection: Connection, script: Script, keys: [str], 
 /// Makes sure the server knows `scripts`, whose failures inside a pipeline
 /// could not be retried one by one.
 priv fn load_scripts(connection: Connection, key: str, scripts: [Script]) needs { Redis } fails { Error } {
-    let loads: Vec<Vec<redis.Arg>> = [[.Str("SCRIPT"), .Str("LOAD"), .Str(script.source.clone())] for script in scripts]
-    for reply in Redis.run_all(connection, key, loads, false)? {
-        if reply is .Err(e) { fail .Redis(.Server(e.clone())) }
+    let query: Vec<redis.Arg> = [.Str("SCRIPT"), .Str("EXISTS")]
+    for script in scripts { query.push(.Str(script.sha.clone())) }
+    let known = reply_items(Redis.run(connection, key, query)?)
+    for i in 0..scripts.len() {
+        if i < known.len() && known[i] == .Int(1) { continue }
+        let _ = Redis.run(connection, key, [.Str("SCRIPT"), .Str("LOAD"), .Str(scripts[i].source.clone())])?
     }
 }
 

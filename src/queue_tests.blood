@@ -1,0 +1,267 @@
+namespace bullmq
+
+priv fn test_name() -> str needs { std.sys.Random } fails { std.os.Errno } { "test-${std.Uuid.v4()?.text()}" }
+
+priv fn test_queue(options: JobOptions = JobOptions {}) -> Queue needs { std.sys.Env, std.sys.Random, Redis } fails { std.os.Errno, Error } {
+    Queue.open(test_name()?, connection: test_connection(), job: options.clone())?
+}
+
+priv fn destroy(queue: Queue) needs { Redis } {
+    match try queue.obliterate(force: true) {
+        .Ok(_) => {}
+        .Err(e) => assert e is .ConnectionClosed,
+    }
+    queue.close()
+}
+
+priv fn read_job(queue: Queue, id: str) -> Job needs { Redis } fails { Error } {
+    queue.job(id)? ?? fail .JobNotFound(id.clone())
+}
+
+priv fn hash_of(queue: Queue, id: str) -> Map<str, str> needs { Redis } fails { Error } {
+    let key = queue.keys.job(id)
+    reply_hash(Redis.run(queue.connection, key, [.Str("HGETALL"), text_arg(key)])?)
+}
+
+@derive(std.Json, Eq, Show)
+priv struct Email { to: str, retries: u64 }
+
+test "an added job reads back as it was written" {
+    provide { std.sys.Host, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let added = queue.add("email", Email { to: "ann", retries: 2 }, attempts: 3, backoff: .Exponential(500), remove_on_fail: .KeepLast(5))?
+        assert added.id == "1" && added.name == "email" && added.timestamp_ms > 0
+        let job = read_job(queue, added.id)?
+        assert job.decode<Email>()? == Email { to: "ann", retries: 2 }
+        assert job.options == added.options && job.options.attempts == 3
+        assert job.timestamp_ms == added.timestamp_ms
+        assert job.state()? is .Waiting && job.is_waiting()?
+        assert job.key() == "bull:${queue.name}:1"
+        assert field(hash_of(queue, "1")?, "data") == "{\"to\":\"ann\",\"retries\":2}"
+        assert queue.job("missing")? is .None
+        assert queue.job_state("missing")? is .Unknown
+        assert (try job.decode<u64>()) is .Err(.Json(_))
+    }
+}
+
+test "options decide where a job waits" {
+    provide { std.sys.Host, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let _ = queue.add("plain", 1u64)?
+        let _ = queue.add("late", 2u64, delay_ms: 60_000)?
+        let _ = queue.add("urgent", 3u64, priority: 1)?
+        let _ = queue.add("less urgent", 4u64, priority: 5)?
+        let counts = queue.counts()?
+        assert counts == JobCounts { waiting: 1, delayed: 1, prioritized: 2 }
+        assert counts.pending() == 4
+        assert [job.name.clone() for job in queue.jobs([.Prioritized])?] == ["urgent", "less urgent"].to_vec()
+        let priorities = queue.counts_by_priority([0, 1, 2, 5])?
+        assert priorities.lookup(0) == .Some(1) && priorities.lookup(1) == .Some(1)
+        assert priorities.lookup(2) == .Some(0) && priorities.lookup(5) == .Some(1)
+    }
+}
+
+test "queue defaults fill options a job leaves unset" {
+    provide { std.sys.Host, Redis.Live } {
+        let queue = test_queue(JobOptions { attempts: 4, backoff: .Fixed(100) })?
+        defer destroy(queue)
+        let first = queue.add("a", 0u64)?
+        assert first.options.attempts == 4 && first.options.backoff is .Fixed(100)
+        assert queue.add("b", 0u64, attempts: 1)?.options.attempts == 1
+    }
+}
+
+test "invalid jobs never reach Redis" {
+    provide { std.sys.Host, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        assert (try queue.add("a", "long text", size_limit: 5)) is .Err(.InvalidConfig(_))
+        assert (try queue.add("a", 0u64, job_id: "12")) is .Err(.InvalidConfig(_))
+        assert (try queue.add("a", 0u64, priority: MAX_PRIORITY + 1)) is .Err(.InvalidConfig(_))
+        assert (try queue.add_bulk([BulkJob { name: "ok" }, BulkJob { name: "bad", options: .{ job_id: "7" } }])) is .Err(.InvalidConfig(_))
+        assert queue.counts()? == JobCounts {}
+        assert (try Queue.open("a:b", connection: test_connection())) is .Err(.InvalidConfig(_))
+        assert (try Queue.open("a", connection: test_connection(), prefix: "")) is .Err(.InvalidConfig(_))
+    }
+}
+
+test "a repeated job id adds nothing" {
+    provide { std.sys.Host, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        assert queue.add("a", 1u64, job_id: "same")?.id == "same"
+        assert queue.add("b", 2u64, job_id: "same")?.id == "same"
+        assert queue.counts()?.waiting == 1
+        let job = read_job(queue, "same")?
+        assert job.name == "a"
+    }
+}
+
+test "deduplication drops jobs until it is lifted" {
+    provide { std.sys.Host, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let first = queue.add("a", 1u64, deduplication: .{ id: "d" })?
+        assert queue.add("a", 2u64, deduplication: .{ id: "d" })?.id == first.id
+        assert queue.deduplication_job_id("d")? == .Some(first.id.clone())
+        let job = read_job(queue, first.id)?
+        assert job.deduplication_id == "d" && job.options.deduplication.id == "d"
+        assert !queue.remove_deduplication("d", "other")?
+        assert queue.remove_deduplication("d", first.id)?
+        assert queue.deduplication_job_id("d")? is .None
+        assert queue.add("a", 3u64, deduplication: .{ id: "d", ttl_ms: 60_000 })?.id != first.id
+        assert queue.remove_deduplication("d")? && !queue.remove_deduplication("d")?
+    }
+}
+
+test "bulk jobs keep their order and options" {
+    provide { std.sys.Host, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let jobs = queue.add_bulk([
+            BulkJob { name: "a", data: json(1u64) },
+            BulkJob { name: "b", data: json("two"), options: .{ delay_ms: 60_000 } },
+            BulkJob { name: "c", options: .{ priority: 3, job_id: "own" } },
+        ])?
+        assert [job.id.clone() for job in jobs] == ["1", "2", "own"].to_vec()
+        assert queue.counts()? == JobCounts { waiting: 1, delayed: 1, prioritized: 1 }
+        let second = read_job(queue, "2")?
+        assert second.data == .Str("two") && second.delay_ms == 60_000
+        assert queue.add_bulk([])?.is_empty()
+    }
+}
+
+test "listing follows the range and order" {
+    provide { std.sys.Host, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        for i in 1..6u64 { let _ = queue.add("n", i)? }
+        assert queue.job_ids([.Waiting])? == ["1", "2", "3", "4", "5"].to_vec()
+        assert queue.job_ids([.Waiting], ascending: false)? == ["5", "4", "3", "2", "1"].to_vec()
+        assert queue.job_ids([.Waiting], first: 1, last: 2)? == ["2", "3"].to_vec()
+        assert [job.id.clone() for job in queue.jobs([.Waiting], first: 1, last: 2)?] == ["2", "3"].to_vec()
+        assert queue.jobs([])?.len() == 5
+        queue.pause()?
+        assert queue.is_paused()? && queue.jobs([.Waiting])?.len() == 5
+        queue.resume()?
+        assert !queue.is_paused()? && queue.counts()?.waiting == 5
+    }
+}
+
+test "delayed jobs can be promoted, moved and reprioritised" {
+    provide { std.sys.Host, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let late = queue.add("late", 0u64, delay_ms: 60_000)?
+        late.change_delay(90_000)?
+        assert late.delay_ms == 90_000 && late.is_delayed()?
+        late.promote()?
+        assert late.is_waiting()?
+        assert (try late.promote()) is .Err(.JobNotInState { .. })
+        late.change_priority(7)?
+        assert late.state()? is .Prioritized
+        assert queue.counts_by_priority([7])?.lookup(7) == .Some(1)
+        let _ = queue.add("b", 0u64, delay_ms: 60_000)?
+        let _ = queue.add("c", 0u64, delay_ms: 60_000)?
+        queue.promote_jobs(1)?
+        assert queue.counts()?.waiting == 2
+    }
+}
+
+test "progress, data and logs can be changed from outside" {
+    provide { std.sys.Host, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let job = queue.add("a", 1u64)?
+        job.update_data(Email { to: "bob", retries: 0 })?
+        job.update_progress(42u64)?
+        assert job.progress.as_u64() == .Some(42)
+        let read = read_job(queue, job.id)?
+        assert read.decode<Email>()?.to == "bob" && read.progress.as_u64() == .Some(42)
+        queue.update_job_progress(job.id, "half")?
+        let again = read_job(queue, job.id)?
+        assert again.progress == .Str("half")
+        assert (try queue.update_job_progress("missing", 1u64)) is .Err(.JobNotFound(_))
+
+        for line in ["one", "two", "three"] { let _ = job.log(line)? }
+        let logs = queue.job_logs(job.id)?
+        assert logs.count == 3 && logs.lines == ["one", "two", "three"].to_vec()
+        assert job.logs(first: 0, last: 1, ascending: false)?.lines == ["three", "two"].to_vec()
+        job.clear_logs(1)?
+        assert job.logs()?.lines == ["three"].to_vec()
+        job.clear_logs()?
+        assert job.logs()?.count == 0
+    }
+}
+
+test "jobs can be removed one by one, cleaned or drained" {
+    provide { std.sys.Host, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        for i in 0..6u64 { let _ = queue.add("n", i)? }
+        let _ = queue.add("late", 0u64, delay_ms: 60_000)?
+        assert queue.remove("1")? && queue.job("1")? is .None
+        assert queue.remove("missing")?
+        assert queue.clean(.Waiting, limit: 2)?.len() == 2
+        assert queue.clean(.Waiting, grace_ms: 60_000)?.is_empty()
+        queue.drain()?
+        assert queue.counts()? == JobCounts { delayed: 1 }
+        queue.drain(delayed: true)?
+        assert queue.counts()? == JobCounts {}
+        assert (try queue.clean(.WaitingChildren)) is .Err(.InvalidConfig(_))
+    }
+}
+
+test "queue-wide limits are stored and cleared" {
+    provide { std.sys.Host, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        assert queue.version()? == LIBRARY_VERSION
+        assert queue.meta()?.concurrency is .None && !queue.is_maxed()?
+        queue.set_global_concurrency(3)?
+        queue.set_global_rate_limit(.{ max: 10, duration_ms: 1000 })?
+        let meta = queue.meta()?
+        assert meta.concurrency == .Some(3) && meta.rate_limit == .Some(RateLimit { max: 10, duration_ms: 1000 })
+        queue.remove_global_concurrency()?
+        queue.remove_global_rate_limit()?
+        assert queue.meta()?.concurrency is .None && queue.meta()?.rate_limit is .None
+        assert queue.rate_limit_ttl()? == 0
+        queue.rate_limit(60_000)?
+        assert queue.rate_limit_ttl()? > 50_000
+        assert queue.remove_rate_limit()? && !queue.remove_rate_limit()?
+    }
+}
+
+test "counts export in the Prometheus format" {
+    provide { std.sys.Host, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let _ = queue.add("a", 0u64)?
+        let text = queue.prometheus_metrics([("env", "a\"b")])?
+        assert text.contains("bullmq_job_count{queue=\"${queue.name}\", state=\"waiting\", env=\"a\\\"b\"} 1\n")
+        assert text.contains("bullmq_job_completed_total{queue=\"${queue.name}\", env=\"a\\\"b\"} 0")
+        assert (try queue.metrics(.Waiting)) is .Err(.InvalidConfig(_))
+    }
+}
+
+test "obliterating leaves nothing behind" {
+    provide { std.sys.Host, Redis.Live } {
+        let queue = test_queue()?
+        for i in 0..20u64 { let _ = queue.add("n", i)? }
+        queue.obliterate(batch: 3)?
+        assert reply_items(Redis.run(queue.connection, "", [.Str("KEYS"), .Str("${queue.keys.base()}*")])?).is_empty()
+        assert queue.trim_events(0)? == 0
+        queue.close()
+        assert (try queue.counts()) is .Err(.ConnectionClosed)
+    }
+}
+
+test "workers are recognised by their connection name" {
+    let keys = Keys { name: "q" }
+    let list = "id=1 name=bull:cQ== addr=a\nid=2 name=bull:cQ==:w:fast addr=b\nid=3 name=bull:cQ==:qe addr=c\nid=4 name= addr=d\n"
+    let workers = workers_in(list, keys)
+    assert [worker.name.clone() for worker in workers] == ["", "fast"].to_vec()
+    assert field(workers[1].fields, "addr") == "b"
+}
