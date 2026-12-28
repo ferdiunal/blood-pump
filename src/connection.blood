@@ -18,8 +18,10 @@ pub struct ConnectionOptions {
     /// Scripts touch several keys at once, so all keys of a queue must share a
     /// hash tag: use a prefix such as `{bull}`.
     pub cluster_nodes: Vec<str> = []
-    /// Most commands in flight at once; more wait for a free connection.
-    /// Connections are only made as needed.
+    /// Most connections in use at once, which are only made as needed. When
+    /// there is none left, scripts wait to share the next round trip and other
+    /// commands wait for their turn. More connections than the default only
+    /// pay off for many tasks and a server that is far away.
     pub max_connections: u64 = 16
     /// The name shown by `CLIENT LIST`.
     pub client_name: str = ""
@@ -92,5 +94,7 @@ priv fn redis_config(options: ConnectionOptions, url: str) -> redis.Config fails
     config.connect_timeout_ms = options.connect_timeout_ms
     config.read_timeout_ms = options.response_timeout_ms
     config.write_timeout_ms = options.response_timeout_ms
+    // Scripts that run together may reply as much as each could alone.
+    config.max_pipeline_rx_bytes = MAX_TOGETHER * config.limits.max_frame_bytes
     config
 }

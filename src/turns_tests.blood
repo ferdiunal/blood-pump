@@ -1,0 +1,204 @@
+namespace bullmq
+
+/// Answers with its argument, or fails when that is `bad`.
+priv const ECHO: str = "if ARGV[1] == 'bad' then return redis.error_reply('ERR bad') end return ARGV[1]"
+
+/// Keeps the server busy for 100 ms, then answers with its argument.
+priv const SLOW_ECHO: str = "local function now() local t = redis.call('TIME') return t[1] * 1000 + t[2] / 1000 end local started = now() while now() - started < 100 do end return ARGV[1]"
+
+/// Loads a script and returns the call that passes `text` to it.
+priv fn call_of(pools: Pools, connection: Connection, key: str, source: str, text: str) -> Vec<redis.Arg> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let sha = reply_text(pool_run(pools, connection, key, [.Str("SCRIPT"), .Str("LOAD"), text_arg(source)])?) ?? ""
+    [.Str("EVALSHA"), .Str(sha), .Uint(1), text_arg(key), text_arg(text)]
+}
+
+priv fn is_echo(reply: Result<redis.Value, Error>, text: str) -> bool {
+    match reply { .Ok(value) => reply_text(value) == .Some("$text"), .Err(_) => false }
+}
+
+priv fn waiting_count(pools: Pools, connection: Connection) -> u64 {
+    std.sync.Shared.with_mutex(pools.state) { mut state =>
+        match pool_index(state, connection) { .Some(index) => state.pools[index].waiting.len(), .None => 0 }
+    }
+}
+
+priv fn free_count(pools: Pools, connection: Connection) -> u64 {
+    std.sync.Shared.with_mutex(pools.state) { mut state =>
+        match pool_index(state, connection) { .Some(index) => state.pools[index].free, .None => 0 }
+    }
+}
+
+/// Waits until exactly `count` tasks wait for their turn.
+priv fn until_waiting(pools: Pools, connection: Connection, count: u64) needs { std.sys.Clock } {
+    let tries: u64 = 0
+    while waiting_count(pools, connection) != count {
+        assert tries < 5_000
+        let _ = pause(1)
+        tries += 1
+    }
+}
+
+test "scripts that go together each get their own reply" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pools = pools_new()
+        defer pools_close(move pools)
+        let connection = pool_open(pools, ConnectionOptions { max_connections: 1, ..test_connection() })?
+        let key = "bullmq-test:turns"
+        let call = call_of(pools, connection, key, ECHO, "")?
+        assert take_turn(pools, connection, node_for(pools, connection, key)?, [])? is .None
+        scope {
+            let tasks: Vec<std.tasks.Task<Result<redis.Value, Error>, std.tasks.NoError>> = []
+            for i in 0..80u64 {
+                tasks.push_linear(fork {
+                    let own = call.clone()
+                    own[4] = .Str(if i % 10 == 3 { "bad" } else { "$i" })
+                    try pool_run(pools, connection, key, own)
+                })
+            }
+            until_waiting(pools, connection, 80)
+            end_turn(pools, connection)
+            let i: u64 = 0
+            for task in move tasks {
+                let reply = task.join_ok()
+                if i % 10 == 3 { assert reply is .Err(.Redis(.Server(_))) } else { assert is_echo(reply, "$i") }
+                i += 1
+            }
+        }
+        assert free_count(pools, connection) == 1 && waiting_count(pools, connection) == 0
+    }
+}
+
+test "only scripts for the same node are taken along, and not too many" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pools = pools_new()
+        defer pools_close(move pools)
+        let connection = pool_open(pools, ConnectionOptions { max_connections: 1, ..test_connection() })?
+        assert take_turn(pools, connection, "", [])? is .None
+        scope {
+            let other_node: std.tasks.Task<bool, std.tasks.NoError> = fork { (try take_turn(pools, connection, "elsewhere:1", [.Str("EVALSHA")])) is .Ok(.None) }
+            until_waiting(pools, connection, 1)
+            let command: std.tasks.Task<bool, std.tasks.NoError> = fork { (try take_turn(pools, connection, "", [])) is .Ok(.None) }
+            until_waiting(pools, connection, 2)
+            let scripts: Vec<std.tasks.Task<bool, std.tasks.NoError>> = []
+            for _ in 0..40 { scripts.push_linear(fork { (try take_turn(pools, connection, "", [.Str("EVALSHA")])) is .Ok(.Some(.Ok(.Int(7)))) }) }
+            until_waiting(pools, connection, 42)
+            let first = take_along(pools, connection, "")
+            assert first.len() == MAX_TOGETHER - 1 && waiting_count(pools, connection) == 42 - first.len()
+            for waiting in move first { answer_waiting(move waiting, .Reply(.Ok(.Int(7)))) }
+            let rest = take_along(pools, connection, "")
+            for waiting in move rest { answer_waiting(move waiting, .Reply(.Ok(.Int(7)))) }
+            for task in move scripts { assert task.join_ok() }
+            // The others get their turn in the order they came.
+            assert waiting_count(pools, connection) == 2
+            end_turn(pools, connection)
+            assert other_node.join_ok() && waiting_count(pools, connection) == 1
+            end_turn(pools, connection)
+            assert command.join_ok()
+        }
+        end_turn(pools, connection)
+        assert free_count(pools, connection) == 1
+    }
+}
+
+test "a task cancelled while it waits leaves the queue" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pools = pools_new()
+        defer pools_close(move pools)
+        let connection = pool_open(pools, ConnectionOptions { max_connections: 1, ..test_connection() })?
+        assert take_turn(pools, connection, "", [])? is .None
+        scope {
+            let waiting: std.tasks.Task<bool, std.tasks.NoError> = fork { (try pool_run(pools, connection, "", command("PING"))).is_err() }
+            until_waiting(pools, connection, 1)
+            waiting.cancel()
+        }
+        assert waiting_count(pools, connection) == 0
+        end_turn(pools, connection)
+        assert free_count(pools, connection) == 1
+        assert pool_run(pools, connection, "", command("PING"))? == .SimpleString("PONG")
+    }
+}
+
+test "cancelling the task that goes does not fail those it took along" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pools = pools_new()
+        defer pools_close(move pools)
+        // Only without a time limit does cancelling end a wait for a reply.
+        let connection = pool_open(pools, ConnectionOptions { max_connections: 1, response_timeout_ms: 0, ..test_connection() })?
+        let key = "bullmq-test:turns"
+        let slow = call_of(pools, connection, key, SLOW_ECHO, "slow")?
+        let quick = call_of(pools, connection, key, ECHO, "quick")?
+        assert take_turn(pools, connection, "", [])? is .None
+        scope {
+            let goes: std.tasks.Task<(), std.tasks.NoError> = fork { let _ = try pool_run(pools, connection, key, slow) }
+            until_waiting(pools, connection, 1)
+            let rides: std.tasks.Task<redis.Value, Error> = fork { pool_run(pools, connection, key, quick)? }
+            until_waiting(pools, connection, 2)
+            end_turn(pools, connection)
+            until_waiting(pools, connection, 0)
+            let _ = pause(20)
+            goes.cancel()
+            assert reply_text(rides.join()?) == .Some("quick")
+        }
+        assert free_count(pools, connection) == 1
+        assert pool_run(pools, connection, "", command("PING"))? == .SimpleString("PONG")
+    }
+}
+
+test "a reply that takes too long fails all that went together, and only those" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pools = pools_new()
+        defer pools_close(move pools)
+        let connection = pool_open(pools, ConnectionOptions { max_connections: 1, response_timeout_ms: 50, ..test_connection() })?
+        let key = "bullmq-test:turns"
+        let slow = call_of(pools, connection, key, SLOW_ECHO, "slow")?
+        assert take_turn(pools, connection, "", [])? is .None
+        scope {
+            let tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> = []
+            for _ in 0..2 { tasks.push_linear(fork { (try pool_run(pools, connection, key, slow)) is .Err(.Redis(.Timeout(_))) }) }
+            until_waiting(pools, connection, 2)
+            end_turn(pools, connection)
+            for task in move tasks { assert task.join_ok() }
+        }
+        assert free_count(pools, connection) == 1
+        assert pool_run(pools, connection, "", command("PING"))? == .SimpleString("PONG")
+    }
+}
+
+test "closing a pool fails the tasks that wait" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pools = pools_new()
+        defer pools_close(move pools)
+        let connection = pool_open(pools, ConnectionOptions { max_connections: 1, ..test_connection() })?
+        assert take_turn(pools, connection, "", [])? is .None
+        scope {
+            let waiting: std.tasks.Task<bool, std.tasks.NoError> = fork { (try pool_run(pools, connection, "", command("PING"))) is .Err(.ConnectionClosed) }
+            until_waiting(pools, connection, 1)
+            pool_close(pools, connection)
+            assert waiting.join_ok()
+        }
+        end_turn(pools, connection)
+    }
+}
+
+test "scripts reach the right node when the slots have moved" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pools = pools_new()
+        defer pools_close(move pools)
+        let connection = pool_open(pools, ConnectionOptions { max_connections: 1, ..test_connection() })?
+        let calls = [call_of(pools, connection, "bullmq-test:$i", ECHO, "$i")? for i in 0..12]
+        // As if all slots had been on one node the last time this looked.
+        std.sync.Shared.with_mutex(pools.state) { mut state =>
+            for i in 1..state.pools[0].slots.len() { state.pools[0].slots[i].node = state.pools[0].slots[0].node.clone() }
+        }
+        scope {
+            let tasks: Vec<std.tasks.Task<redis.Value, Error>> = []
+            for i in 0..calls.len() { tasks.push_linear(fork { pool_run(pools, connection, "bullmq-test:$i", calls[i])? }) }
+            let i: u64 = 0
+            for task in move tasks {
+                assert is_echo(task.join(), "$i")
+                i += 1
+            }
+        }
+        assert free_count(pools, connection) == 1
+    }
+}

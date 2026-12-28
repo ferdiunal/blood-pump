@@ -22,7 +22,11 @@ priv struct Pool {
     priv serial: u64
     priv options: ConnectionOptions
     priv config: redis.Config
-    priv permits: std.sync.Shared<std.sync.Semaphore>
+    /// How many more connections may be in use.
+    priv free: u64
+    /// Empty while `free` is not zero.
+    priv waiting: Vec<Waiting>
+    priv next_ticket: u64
     priv idle: Vec<IdleClient>
     /// Counts lost connections. When one is lost its siblings most likely are
     /// too, so those from earlier epochs are not used again.
@@ -51,8 +55,8 @@ priv fn pools_close(move pools: Pools) needs { std.sys.Net, std.sys.Poll } {
 }
 
 priv fn pool_release(move pool: Pool) needs { std.sys.Net, std.sys.Poll } {
-    let Pool { permits, idle, .. } = move pool
-    std.sync.Shared.release(move permits)
+    let Pool { waiting, idle, .. } = move pool
+    for task in move waiting { turn_away(move task) }
     close_clients(move idle)
 }
 
@@ -78,7 +82,9 @@ priv fn pool_open(pools: Pools, options: ConnectionOptions) -> Connection needs 
             serial
             options: options.clone()
             config: config.clone()
-            permits: std.sync.Shared.new(std.sync.Semaphore.new(options.max_connections))
+            free: options.max_connections
+            waiting: []
+            next_ticket: 0
             idle: []
             epoch: 0
             slots: []
@@ -299,31 +305,77 @@ priv fn with_client<T>(
     node: str,
     body: (mut redis.Client) -> Result<T, redis.Error> from {},
 ) -> Result<T, redis.Error> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
-    let shared: Option<std.sync.Shared<std.sync.Semaphore>> = std.sync.Shared.with_mutex(pools.state) { mut state =>
-        match pool_index(state, connection) {
-            .Some(index) => .Some(std.sync.Shared.share(state.pools[index].permits)),
-            .None => .None,
-        }
-    }
-    let permits = match move shared {
-        .Some(permits) => permits,
-        .None => fail .ConnectionClosed,
-    }
-    defer std.sync.Shared.release(move permits)
-    std.sync.Shared.with(permits) { permits => permits.acquire(1) }
-    defer std.sync.Shared.with(permits) { permits => permits.release(1) }
+    let _ = take_turn(pools, connection, node, [])?
+    defer end_turn(pools, connection)
+    let idle = borrow_client(pools, connection, node)?
+    let result = body(mut idle.client)
+    idle.used_ns = std.sys.Clock.now()
+    give_back(pools, connection, move idle)
+    result
+}
 
-    let idle = match take_working(pools, connection, node) {
+/// A connection to `node` for a task whose turn it is.
+priv fn borrow_client(pools: Pools, connection: Connection, node: str) -> IdleClient needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    match take_working(pools, connection, node) {
         .Some(idle) => idle,
         .None => {
             let dial = dial_settings(pools, connection, node)?
             IdleClient { node: node.clone(), epoch: dial.epoch, used_ns: 0, client: connect(dial)? }
         }
     }
-    let result = body(mut idle.client)
+}
+
+/// Runs one script call on `node`, on its own or along with others.
+priv fn run_script_on(pools: Pools, connection: Connection, node: str, script: [redis.Arg]) -> Result<redis.Value, redis.Error> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    if take_turn(pools, connection, node, script)? is .Some(reply) { return reply }
+    let idle = {
+        errdefer end_turn(pools, connection)
+        borrow_client(pools, connection, node)?
+    }
+    let others = take_along(pools, connection, node)
+    let replies: Vec<Result<redis.Value, redis.Error>> = if others.is_empty() {
+        [try idle.client.cmd(script)]
+    } else {
+        run_together(mut idle.client, script, others)
+    }
     idle.used_ns = std.sys.Clock.now()
     give_back(pools, connection, move idle)
-    result
+    end_turn(pools, connection)
+    replies.reverse()
+    let own = replies.try_pop() ?? .Err(.Closed)
+    for other in move others { answer_waiting(move other, .Reply(replies.try_pop() ?? .Err(.Closed))) }
+    own
+}
+
+/// The replies to `script` and those of `others`, in this order.
+priv fn run_together(mut client: redis.Client, script: [redis.Arg], others: [Waiting]) -> Vec<Result<redis.Value, redis.Error>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let pipeline = redis.Pipeline.new()
+    pipeline.cmd(script)
+    for other in others { pipeline.cmd(other.script) }
+    let result: Result<Vec<Result<redis.Value, redis.ServerError>>, redis.Error> = .Ok([])
+    finish_pipeline(mut client, move pipeline, mut result)
+    let answers: Vec<Result<redis.Value, redis.Error>> = []
+    match move result {
+        .Ok(replies) => {
+            for reply in move replies {
+                match move reply {
+                    .Ok(value) => answers.push(.Ok(value)),
+                    .Err(e) => answers.push(.Err(.Server(e))),
+                }
+            }
+        }
+        .Err(e) => {
+            for _ in 0..=others.len() { answers.push(.Err(e.clone())) }
+        }
+    }
+    answers
+}
+
+/// Stores the replies in `result`, even if the task gets cancelled meanwhile:
+/// that must not fail the others whose scripts are in the pipeline.
+priv fn finish_pipeline(mut client: redis.Client, move pipeline: redis.Pipeline, mut result: Result<Vec<Result<redis.Value, redis.ServerError>>, redis.Error>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    // Only in a `defer` do connections go on working in a cancelled task.
+    defer { result = try client.exec_pipeline(move pipeline) }
 }
 
 /// What to do after a node turned a command away without running it.
@@ -396,6 +448,17 @@ priv fn with_node<T>(
 }
 
 priv fn pool_run(pools: Pools, connection: Connection, key: str, command: [redis.Arg]) -> redis.Value needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    if !command.is_empty() && command[0] == .Str("EVALSHA") {
+        let node = node_for(pools, connection, key)?
+        match run_script_on(pools, connection, node, command)? {
+            .Ok(reply) => return reply,
+            .Err(.Server(e)) if !node.is_empty() && redirect_of(e) is .Some(_) => {}
+            .Err(e) => {
+                if !node.is_empty() && is_worth_retrying(e) { let _ = try cluster_refresh(pools, connection) }
+                fail .Redis(e)
+            }
+        }
+    }
     with_node<redis.Value>(pools, connection, key, { mut client => try client.cmd(command) }, { _ => .None })?
 }
 

@@ -1,0 +1,144 @@
+/// Who may use a pool's connections when there are fewer than tasks.
+///
+/// Tasks get their turn in the order they came. One that only has a script to
+/// run need not wait for a connection of its own, though: whoever goes next
+/// takes the script along. That saves Redis from reading and answering each
+/// alone, which costs it a good part of its time.
+namespace bullmq
+
+/// Most scripts in one round trip. A lost connection fails them all, and all
+/// have to be answered within the time allowed for one.
+priv const MAX_TOGETHER: u64 = 32
+
+/// A task that waits for its turn.
+priv struct Waiting {
+    priv ticket: u64
+    priv node: str
+    /// A script call that another task may take along, or empty.
+    priv script: Vec<redis.Arg>
+    /// Letting go of it without an answer means that the pool has been closed.
+    priv desk: std.sync.Sink<Answer>
+}
+
+/// What a waiting task gets, once.
+priv enum Answer {
+    /// The turn has come, to be ended with [[end_turn]].
+    Go
+    /// Somebody took the script along.
+    Reply(Result<redis.Value, redis.Error>)
+}
+
+/// What a task finds when it wants a connection.
+priv enum Place { Free, Queued { ticket: u64, answers: std.sync.Channel<Answer> }, NoPool }
+
+/// Answers a waiting task, if it is still there.
+priv fn answer_waiting(move waiting: Waiting, move answer: Answer) {
+    let Waiting { desk, .. } = move waiting
+    let _ = desk.try_send(move answer)
+    std.sync.Sink.release(move desk)
+}
+
+priv fn turn_away(move waiting: Waiting) {
+    let Waiting { desk, .. } = move waiting
+    std.sync.Sink.release(move desk)
+}
+
+/// Waits until the calling task may use a connection to `node`, which it has to
+/// follow up with [[end_turn]]. Gives the reply to `script` instead if somebody
+/// took that along.
+priv fn take_turn(pools: Pools, connection: Connection, node: str, script: [redis.Arg]) -> Option<Result<redis.Value, redis.Error>> fails { Error } {
+    let place: Place = std.sync.Shared.with_mutex(pools.state) { mut state =>
+        match pool_index(state, connection) {
+            .Some(index) => queue_up(mut state.pools[index], node, script),
+            .None => .NoPool,
+        }
+    }
+    match move place {
+        .Free => .None,
+        .NoPool => fail .ConnectionClosed,
+        .Queued { ticket, answers } => {
+            defer std.sync.Channel.release(move answers)
+            let answer = (try answers.recv()).ok()
+            // Without one, this task has been cancelled or the pool closed.
+            if answer is .None {
+                if withdraw(pools, connection, ticket) { fail .ConnectionClosed }
+                // Somebody has already picked this task. A `defer` waits for
+                // the answer even in a cancelled one.
+                defer { answer = (try answers.recv()).ok() }
+            }
+            match move answer {
+                .Some(.Go) => .None,
+                .Some(.Reply(reply)) => .Some(reply),
+                .None => fail .ConnectionClosed,
+            }
+        }
+    }
+}
+
+priv fn queue_up(mut pool: Pool, node: str, script: [redis.Arg]) -> Place {
+    if pool.free > 0 {
+        pool.free -= 1
+        return .Free
+    }
+    let answers = std.sync.Channel.new<Answer>(1)
+    let ticket = pool.next_ticket
+    pool.next_ticket += 1
+    pool.waiting.push_linear(Waiting { ticket, node: node.clone(), script: script.to_vec(), desk: answers.sink() })
+    .Queued { ticket, answers }
+}
+
+/// Leaves the queue. Answers `false` for a task that is no longer in it.
+priv fn withdraw(pools: Pools, connection: Connection, ticket: u64) -> bool {
+    let found: Option<Waiting> = std.sync.Shared.with_mutex(pools.state) { mut state =>
+        match pool_index(state, connection) {
+            .Some(index) => match (state.pools[index].waiting.find_index { waiting => waiting.ticket == ticket }) {
+                .Some(at) => state.pools[index].waiting.try_remove(at),
+                .None => .None,
+            },
+            .None => .None,
+        }
+    }
+    match move found {
+        .Some(waiting) => {
+            turn_away(move waiting)
+            true
+        }
+        .None => false,
+    }
+}
+
+/// Gives the turn to the task that has waited longest.
+priv fn end_turn(pools: Pools, connection: Connection) {
+    let next: Option<Waiting> = std.sync.Shared.with_mutex(pools.state) { mut state =>
+        match pool_index(state, connection) {
+            .Some(index) => {
+                let next = state.pools[index].waiting.try_remove(0)
+                if next is .None { state.pools[index].free += 1 }
+                move next
+            }
+            .None => .None,
+        }
+    }
+    match move next {
+        .Some(waiting) => answer_waiting(move waiting, .Go),
+        .None => {}
+    }
+}
+
+/// Takes scripts for `node` out of the queue, to run along with another.
+priv fn take_along(pools: Pools, connection: Connection, node: str) -> Vec<Waiting> {
+    std.sync.Shared.with_mutex(pools.state) { mut state =>
+        let taken: Vec<Waiting> = []
+        if pool_index(state, connection) is .Some(index) {
+            let all = std.mem.replace(mut state.pools[index].waiting, [])
+            for waiting in move all {
+                if waiting.script.is_empty() || waiting.node != node || taken.len() + 1 >= MAX_TOGETHER {
+                    state.pools[index].waiting.push_linear(move waiting)
+                } else {
+                    taken.push_linear(move waiting)
+                }
+            }
+        }
+        taken
+    }
+}
