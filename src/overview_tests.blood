@@ -1,0 +1,100 @@
+namespace bullmq
+
+test "workers and listeners are recognised by their connection name" {
+    let list = "id=1 name=bull:cQ== addr=a\nid=2 name=bull:cQ==:w:fast addr=b\nid=3 name=bull:cQ==:qe addr=c\nid=4 name= addr=d\nid=5 name=bull:cQ==:other\nid=6 name=bull:?? addr=e\nid=7 name=other:cQ== addr=f\n"
+    let clients = clients_by_queue(list, "bull").lookup_str("q") ?? []
+    assert [client.name.clone() for client in clients] == ["", "fast", ""].to_vec()
+    assert [client.kind for client in clients] == [QueueClientKind.Worker, .Worker, .EventListener].to_vec()
+    assert field(clients[1].fields, "addr") == "b"
+    assert clients_by_queue(list, "bull").len() == 1
+}
+
+test "replicas are read from what their primary says" {
+    let text = "# Replication\r\nrole:master\r\nconnected_slaves:2\r\nslave0:ip=10.0.0.2,port=6380,state=online,offset=1,lag=0\r\nslave1:ip=10.0.0.3,port=6381,state=wait_bgsave,offset=0,lag=0\r\n"
+    let nodes = nodes_in(text, "10.0.0.1:6379")
+    assert nodes.len() == 3
+    assert nodes[0].role is .Primary && nodes[0].is_online && nodes[0].primary == ""
+    assert field(nodes[0].info, "connected_slaves") == "2"
+    assert nodes[1].address == "10.0.0.2:6380" && nodes[1].role is .Replica && nodes[1].is_online
+    assert nodes[1].primary == "10.0.0.1:6379" && !nodes[2].is_online
+    let replica = nodes_in("role:slave\r\nmaster_host:10.0.0.1\r\nmaster_port:6379\r\n", "10.0.0.2:6380")
+    assert replica.len() == 1 && replica[0].role is .Replica && replica[0].primary == "10.0.0.1:6379"
+}
+
+test "wildcards in a prefix stand for themselves" {
+    assert glob_escape("{a}:*?[b]\\") == "{a}:\\*\\?\\[b\\]\\\\"
+}
+
+test "queues are found by their metadata" {
+    provide { std.sys.Host, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let other = test_queue()?
+        defer destroy(other)
+        let _ = queue.add("n", 0u64, job_id: "meta")?
+        let names = queue_names(queue.connection, TEST_PREFIX)?
+        let sorted = names.clone()
+        sorted.sort()
+        assert names == sorted
+        assert names.contains(queue.name) && names.contains(other.name)
+        assert !names.any({ name => name.contains(":") })
+        assert (try queue_names(queue.connection, "a:b")) is .Err(.InvalidConfig(_))
+    }
+}
+
+test "looking at a queue leaves no trace" {
+    provide { std.sys.Host, Redis.Live } {
+        let name = test_name()?
+        let queue = Queue.open(name, connection: test_connection(), prefix: TEST_PREFIX, skip_meta_update: true)?
+        defer queue.close()
+        assert queue.counts()? == JobCounts {} && queue.groups()?.is_empty() && queue.recent_events()?.is_empty()
+        assert !queue_names(queue.connection, TEST_PREFIX)?.contains(name)
+    }
+}
+
+test "the nodes say how they are" {
+    provide { std.sys.Host, Redis.Live } {
+        let connection = Redis.open(test_connection())?
+        let nodes = redis_nodes(connection)?
+        assert nodes.len() == Redis.primaries(connection)?.len()
+        for node in nodes {
+            assert node.role is .Primary && node.is_online && node.address.contains(":")
+            assert !field(node.info, "redis_version").is_empty()
+        }
+    }
+}
+
+test "connected workers and listeners are listed per queue" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue, name: "alpha")?
+        defer worker.close()
+        let events = test_events(queue)?
+        defer events.close()
+        scope {
+            let run: std.tasks.Task<(), Error> = fork { worker.run() { mut _job, _ => .Ok(.Null) }? }
+            while !(worker.next_event() is .Some(.Drained)) {}
+            let all = (try queue_clients(queue.connection, TEST_PREFIX)).unwrap_or([])
+            let workers = [client.name.clone() for client in all if client.queue == queue.name && client.kind is .Worker]
+            assert workers == ["alpha"].to_vec()
+            assert [client.queue.clone() for client in all if client.queue == queue.name && client.kind is .EventListener].len() == 1
+            worker.stop()
+            assert run.join().is_ok()
+        }
+    }
+}
+
+test "recent events come newest first and continue after an id" {
+    provide { std.sys.Host, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        for i in 0..3u64 { let _ = queue.add("job $i", i)? }
+        let all = queue.recent_events()?
+        assert all.len() == 6 && all[0].kind is .Waiting { .. } && all[0].job_id == "3"
+        assert all[5].kind is .Added { name: "job 0" } && all[5].job_id == "1"
+        assert [event.id.clone() for event in queue.recent_events(2)?] == [all[0].id.clone(), all[1].id.clone()].to_vec()
+        assert [event.id.clone() for event in queue.recent_events(100, all[2].id)?] == [all[0].id.clone(), all[1].id.clone()].to_vec()
+        assert queue.recent_events(100, all[0].id)?.is_empty()
+    }
+}

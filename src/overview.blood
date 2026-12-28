@@ -1,0 +1,202 @@
+/// What is there: queues, who is connected to them, and the Redis nodes.
+namespace bullmq
+
+/// Most keys to look at in one round trip.
+priv const SCAN_BATCH: u64 = 1_000
+
+/// The names of all queues that use `prefix`, in alphabetical order.
+///
+/// Looks at every key in Redis, a thousand at a time, so do not call this for
+/// every job.
+pub fn queue_names(connection: Connection, prefix: str = "bull") -> Vec<str> needs { Redis } fails { Error } {
+    check_prefix(prefix)?
+    let start = "$prefix:"
+    let names: Vec<str> = []
+    for address in Redis.primaries(connection)? {
+        let cursor = "0"
+        while true {
+            let reply = Redis.run_on(connection, address, [.Str("SCAN"), text_arg(cursor), .Str("MATCH"), text_arg("${glob_escape(start)}*:meta"), .Str("COUNT"), .Uint(SCAN_BATCH)])?
+            let parts = reply_items(reply)
+            if parts.len() < 2 { break }
+            for key in reply_texts(parts[1]) {
+                if key.len() < start.len() + ":meta".len() { continue }
+                let name = key[start.len()..key.len() - ":meta".len()]
+                // A job may be called `meta`, but only below its queue.
+                if name.is_empty() || name.contains(":") || names.contains(name) { continue }
+                names.push(name.clone())
+            }
+            cursor = reply_text(parts[0]) ?? "0"
+            if cursor == "0" { break }
+        }
+    }
+    names.sort()
+    names
+}
+
+/// Keeps `SCAN` from taking parts of a prefix for wildcards.
+priv fn glob_escape(text: str) -> str {
+    let escaped = text.replace("\\", "\\\\")
+    for special in ["*", "?", "[", "]"] { escaped = escaped.replace(special, "\\$special") }
+    escaped
+}
+
+/// A connected worker, from any BullMQ client.
+pub struct WorkerInfo {
+    /// [[WorkerOptions.name]], or empty.
+    pub name: str
+    /// Everything `CLIENT LIST` says about it, such as `addr` and `age`.
+    pub fields: Map<str, str>
+}
+
+/// The workers connected to this queue. Empty on servers without
+/// `CLIENT LIST`, as some hosted ones are.
+pub fn Queue.workers(queue: Queue) -> Vec<WorkerInfo> needs { Redis } fails { Error } {
+    let workers: Vec<WorkerInfo> = []
+    for client in move queue_clients(queue.connection, queue.keys.prefix)? {
+        if client.queue == queue.name && client.kind is .Worker { workers.push(WorkerInfo { name: client.name, fields: client.fields }) }
+    }
+    workers
+}
+
+@derive(Copy, Eq, Show)
+pub enum QueueClientKind {
+    Worker
+    /// Follows a queue's events, like [[QueueEvents]].
+    EventListener
+}
+
+/// A worker or event listener connected to a queue, from any BullMQ client.
+pub struct QueueClient {
+    pub queue: str
+    pub kind: QueueClientKind
+    /// [[WorkerOptions.name]], or empty.
+    pub name: str
+    /// Everything `CLIENT LIST` says about it, such as `addr` and `age`.
+    pub fields: Map<str, str>
+}
+
+/// The workers and event listeners connected to all queues that use `prefix`.
+/// Empty on servers without `CLIENT LIST`, as some hosted ones are.
+pub fn queue_clients(connection: Connection, prefix: str = "bull") -> Vec<QueueClient> needs { Redis } fails { Error } {
+    check_prefix(prefix)?
+    let failure: Option<Error> = .None
+    let answers: u64 = 0
+    // A client shows up on whichever nodes it talks to, so each queue's are
+    // taken from the node that knows the most of them.
+    let best: Map<str, Vec<QueueClient>> = Map.new()
+    for address in Redis.primaries(connection)? {
+        let list = match try Redis.run_on(connection, address, [.Str("CLIENT"), .Str("LIST")]) {
+            .Ok(reply) => reply_text(reply) ?? "",
+            .Err(.Redis(.Server(_))) => "",
+            .Err(e) => {
+                failure = .Some(e)
+                continue
+            }
+        }
+        answers += 1
+        for (queue, clients) in move clients_by_queue(list, prefix).into_entries() {
+            let known = if best.get_view(queue) is .Some(clients) { clients.len() } else { 0 }
+            if clients.len() > known { best.insert(queue, clients) }
+        }
+    }
+    if answers == 0 && failure is .Some(e) { fail e }
+    let all: Vec<QueueClient> = []
+    for (_, clients) in move best.into_entries() { all.append_move(clients) }
+    all.sort_by_key({ client => client.queue.clone() })
+    all
+}
+
+/// Finds the workers and event listeners in a reply to `CLIENT LIST`.
+priv fn clients_by_queue(list: str, prefix: str) -> Map<str, Vec<QueueClient>> {
+    let found: Map<str, Vec<QueueClient>> = Map.new()
+    for line in list.lines() {
+        let fields: Map<str, str> = Map.new()
+        for pair in line.split(" ") {
+            let at = pair.find("=") ?? continue
+            fields.insert(pair[0..at].clone(), pair[at + 1..pair.len()].clone())
+        }
+        if client_from(field(fields, "name"), prefix) is .Some((queue, kind, name)) {
+            found.push_entry(queue.clone(), QueueClient { queue, kind, name, fields })
+        }
+    }
+    found
+}
+
+/// Reads a connection's name, as made by [[Keys.client_name]].
+priv fn client_from(client_name: str, prefix: str) -> Option<(str, QueueClientKind, str)> {
+    if !client_name.starts_with("$prefix:") { return .None }
+    let rest = client_name[prefix.len() + 1..client_name.len()]
+    let end = rest.find(":") ?? rest.len()
+    let bytes = std.enc.base64_decode_vec(rest[0..end], .Standard) ?? return .None
+    let queue = bytes_text(bytes)
+    let role = rest[end..rest.len()]
+    if role.is_empty() { return .Some((queue, .Worker, "")) }
+    if role == ":qe" { return .Some((queue, .EventListener, "")) }
+    if role.starts_with(":w:") { return .Some((queue, .Worker, role[3..role.len()].clone())) }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum NodeRole { Primary, Replica }
+
+/// A Redis server that this connection uses, or a replica of one.
+pub struct RedisNode {
+    /// `host:port`, as the nodes know each other.
+    pub address: str
+    pub role: NodeRole
+    /// The address of a replica's primary, otherwise empty.
+    pub primary: str = ""
+    /// Whether a primary answered, or a replica keeps up with its primary.
+    pub is_online: bool
+    /// Everything `INFO` says, such as `used_memory`. Empty for replicas, which
+    /// only their primary was asked about, and for nodes that do not answer.
+    pub info: Map<str, str>
+}
+
+/// The nodes of the cluster, or the only server, each followed by its replicas.
+pub fn redis_nodes(connection: Connection) -> Vec<RedisNode> needs { Redis } fails { Error } {
+    let nodes: Vec<RedisNode> = []
+    for address in Redis.primaries(connection)? {
+        match try Redis.run_on(connection, address, [.Str("INFO")]) {
+            .Ok(reply) => nodes.append_move(nodes_in(reply_text(reply) ?? "", address)),
+            .Err(_) => nodes.push(RedisNode { address: address.clone(), role: .Primary, is_online: false, info: Map.new() }),
+        }
+    }
+    nodes
+}
+
+/// A node and its replicas, from the node's reply to `INFO`.
+priv fn nodes_in(text: str, address: str) -> Vec<RedisNode> {
+    let info: Map<str, str> = Map.new()
+    for line in text.lines() {
+        let colon = line.find(":") ?? continue
+        info.insert(line[0..colon].clone(), line[colon + 1..line.len()].trim().clone())
+    }
+    let replicas: Vec<RedisNode> = []
+    for i in 0..field_u64(info, "connected_slaves") ?? 0 {
+        // Such as `ip=10.0.0.2,port=6379,state=online,offset=42,lag=0`.
+        let about: Map<str, str> = Map.new()
+        for pair in field(info, "slave$i").split(",") {
+            let at = pair.find("=") ?? continue
+            about.insert(pair[0..at].clone(), pair[at + 1..pair.len()].clone())
+        }
+        if about.is_empty() { continue }
+        replicas.push(RedisNode {
+            address: "${field(about, "ip")}:${field(about, "port")}"
+            role: .Replica
+            primary: address.clone()
+            is_online: field(about, "state") == "online"
+            info: Map.new()
+        })
+    }
+    let is_replica = field(info, "role") == "slave"
+    let nodes: Vec<RedisNode> = [RedisNode {
+        address: address.clone()
+        role: if is_replica { .Replica } else { .Primary }
+        primary: if is_replica { "${field(info, "master_host")}:${field(info, "master_port")}" } else { "" }
+        is_online: true
+        info
+    }]
+    nodes.append_move(replicas)
+    nodes
+}

@@ -125,6 +125,28 @@ pub fn QueueEvents.next(mut events: QueueEvents, wait_ms: Option<u64> = .None) -
     events.unread.try_pop()
 }
 
+/// The newest events, at most `count` of them, the newest first. With `after`,
+/// only those since the event with that id. Unlike [[QueueEvents.next]], it
+/// does not wait for any.
+pub fn Queue.recent_events(queue: Queue, count: u64 = 100, after: str = "") -> Vec<QueueEvent> needs { Redis } fails { Error } {
+    let key = queue.keys.key("events")
+    let from = if after.is_empty() { "-" } else { after }
+    let entries = reply_items(Redis.run(queue.connection, key, [.Str("XREVRANGE"), text_arg(key), .Str("+"), text_arg(from), .Str("COUNT"), .Uint(count)])?)
+    let events: Vec<QueueEvent> = []
+    for entry in entries {
+        // Redis before 6.2 cannot leave out the start of a range itself.
+        if event_in(entry) is .Some(event) && event.id != after { events.push(event) }
+    }
+    events
+}
+
+/// Reads one entry of the stream.
+priv fn event_in(entry: redis.Value) -> Option<QueueEvent> {
+    let parts = reply_items(entry.clone())
+    if parts.len() < 2 { return .None }
+    .Some(event_from_fields(reply_text(parts[0]) ?? "", reply_hash(parts[1])))
+}
+
 /// Fetches what has happened since the last read, once all of that is used up.
 priv fn read_events(mut events: QueueEvents, block_ms: u64) needs { Redis, std.tasks.Tasks } fails { Error } {
     let key = events.keys.key("events")
@@ -137,11 +159,9 @@ priv fn read_events(mut events: QueueEvents, block_ms: u64) needs { Redis, std.t
     let stream = reply_items(streams[0].clone())
     if stream.len() < 2 { return }
     for entry in reply_items(stream[1].clone()) {
-        let parts = reply_items(entry.clone())
-        if parts.len() < 2 { continue }
-        let id = reply_text(parts[0]) ?? ""
-        events.last_id = id.clone()
-        events.unread.push(event_from_fields(id, reply_hash(parts[1])))
+        let .Some(event) = event_in(entry) else { continue }
+        events.last_id = event.id.clone()
+        events.unread.push(event)
     }
     events.unread.reverse()
 }

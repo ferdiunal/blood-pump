@@ -188,14 +188,6 @@ pub struct ChildPage {
     pub total: u64 = 0
 }
 
-/// A connected worker, from any BullMQ client.
-pub struct WorkerInfo {
-    /// [[WorkerOptions.name]], or empty.
-    pub name: str
-    /// Everything `CLIENT LIST` says about it, such as `addr` and `age`.
-    pub fields: Map<str, str>
-}
-
 pub struct JobLogs {
     pub lines: Vec<str> = []
     /// How many lines the job has in total.

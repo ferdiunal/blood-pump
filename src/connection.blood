@@ -54,8 +54,10 @@ pub shareable service Redis {
     fn run(connection: Connection, key: str, command: [redis.Arg]) -> redis.Value fails { Error }
     /// Runs commands in one round trip, inside `MULTI` when `atomic`.
     fn run_all(connection: Connection, key: str, commands: [Vec<redis.Arg>], atomic: bool) -> Vec<Result<redis.Value, redis.ServerError>> fails { Error }
-    /// Runs a command on every primary that answers.
-    fn run_on_primaries(connection: Connection, command: [redis.Arg]) -> Vec<redis.Value> fails { Error }
+    /// The primaries' addresses as `host:port`, or that of the only server.
+    fn primaries(connection: Connection) -> Vec<str> fails { Error }
+    /// Runs one command on the node at one of the addresses from `primaries`.
+    fn run_on(connection: Connection, address: str, command: [redis.Arg]) -> redis.Value fails { Error }
 }
 
 pub layer Redis.Live: Redis needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
@@ -66,7 +68,8 @@ pub layer Redis.Live: Redis needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.
     fn close(connection: Connection) { pool_close(pools, connection) }
     fn run(connection: Connection, key: str, command: [redis.Arg]) -> redis.Value fails { Error } { pool_run(pools, connection, key, command)? }
     fn run_all(connection: Connection, key: str, commands: [Vec<redis.Arg>], atomic: bool) -> Vec<Result<redis.Value, redis.ServerError>> fails { Error } { pool_run_all(pools, connection, key, commands, atomic)? }
-    fn run_on_primaries(connection: Connection, command: [redis.Arg]) -> Vec<redis.Value> fails { Error } { pool_run_on_primaries(pools, connection, command)? }
+    fn primaries(connection: Connection) -> Vec<str> fails { Error } { pool_primaries(pools, connection)? }
+    fn run_on(connection: Connection, address: str, command: [redis.Arg]) -> redis.Value fails { Error } { pool_run_on(pools, connection, address, command)? }
 }
 
 /// Resolves the options to a single server's settings, or a seed node's.

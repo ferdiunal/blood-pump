@@ -21,6 +21,13 @@ pub struct GroupInfo {
     pub status: GroupStatus
     pub waiting: u64
     pub active: u64
+    /// Set by [[Queue.set_group_concurrency]].
+    pub concurrency: Option<u64> = .None
+    /// Set by [[Queue.set_group_rate_limit]].
+    pub rate_limit: Option<RateLimit> = .None
+    /// The Unix time in milliseconds when `.RateLimited` or `.Gathering` ends
+    /// at the latest.
+    pub until_ms: Option<u64> = .None
 }
 
 priv fn group_call(keys: Keys, operation: str, move args: Vec<redis.Arg>) -> ScriptCall {
@@ -170,7 +177,10 @@ pub fn Queue.set_group_rate_limit(queue: Queue, id: str, limit: RateLimit) needs
 pub fn Queue.remove_group_rate_limit(queue: Queue, id: str) needs { Redis } fails { Error } { set_for_group(queue, "limits", id, "")? }
 
 pub fn Queue.group_rate_limit(queue: Queue, id: str) -> Option<RateLimit> needs { Redis } fails { Error } {
-    let text = group_setting(queue, "limits", id)?
+    parse_rate_limit(group_setting(queue, "limits", id)?)
+}
+
+priv fn parse_rate_limit(text: str) -> Option<RateLimit> {
     let colon = text.find(":") ?? return .None
     .Some(RateLimit {
         max: std.num.parse_u64(text[0..colon]) ?? 0
@@ -212,7 +222,7 @@ pub fn Queue.group(queue: Queue, id: str) -> GroupInfo needs { Redis } fails { E
 
 priv fn group_from(entry: redis.Value) -> GroupInfo {
     let parts = reply_items(entry.clone())
-    if parts.len() < 4 { return GroupInfo { id: "", status: .Idle, waiting: 0, active: 0 } }
+    if parts.len() < 7 { return GroupInfo { id: "", status: .Idle, waiting: 0, active: 0 } }
     let status: GroupStatus = match reply_text(parts[1]) ?? "" {
         "waiting" => .Waiting,
         "maxed" => .Maxed,
@@ -221,7 +231,15 @@ priv fn group_from(entry: redis.Value) -> GroupInfo {
         "paused" => .Paused,
         _ => .Idle,
     }
-    GroupInfo { id: reply_text(parts[0]) ?? "", status, waiting: reply_u64(parts[2]), active: reply_u64(parts[3]) }
+    GroupInfo {
+        id: reply_text(parts[0]) ?? ""
+        status
+        waiting: reply_u64(parts[2])
+        active: reply_u64(parts[3])
+        concurrency: (try std.num.parse_u64(reply_text(parts[4]) ?? "")).ok()
+        rate_limit: parse_rate_limit(reply_text(parts[5]) ?? "")
+        until_ms: (try std.num.parse_u64(reply_text(parts[6]) ?? "")).ok()
+    }
 }
 
 /// How many jobs are waiting in groups, which [[Queue.counts]] leaves out.

@@ -415,21 +415,29 @@ priv fn transaction_replies(move replies: Vec<Result<redis.Value, redis.ServerEr
     results
 }
 
-priv fn pool_run_on_primaries(pools: Pools, connection: Connection, command: [redis.Arg]) -> Vec<redis.Value> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
-    let slots: Vec<SlotRange> = std.sync.Shared.with_mutex(pools.state) { mut state =>
+/// The primaries known so far, and whether they are a cluster's.
+priv fn known_primaries(pools: Pools, connection: Connection) -> (Vec<str>, bool) fails { Error } {
+    let found: Option<(Vec<str>, bool)> = std.sync.Shared.with_mutex(pools.state) { mut state =>
         match pool_index(state, connection) {
-            .Some(index) => state.pools[index].slots.clone(),
-            .None => [],
+            .Some(index) => {
+                let nodes = primaries_of(state.pools[index].slots)
+                if !nodes.is_empty() { return .Some((nodes, true)) }
+                .Some((["${state.pools[index].config.host}:${state.pools[index].config.port}"], false))
+            }
+            .None => .None,
         }
     }
-    if slots.is_empty() { return [pool_run(pools, connection, "", command)?] }
-    let replies: Vec<redis.Value> = []
-    for node in primaries_of(slots) {
-        let asked = try with_client(pools, connection, node) { mut client => try client.cmd(command) }
-        match move asked {
-            .Ok(.Ok(reply)) => replies.push(reply),
-            _ => {}
-        }
-    }
-    replies
+    match move found { .Some(found) => found, .None => fail .ConnectionClosed }
+}
+
+priv fn pool_primaries(pools: Pools, connection: Connection) -> Vec<str> fails { Error } {
+    let (nodes, _) = known_primaries(pools, connection)?
+    nodes
+}
+
+priv fn pool_run_on(pools: Pools, connection: Connection, address: str, command: [redis.Arg]) -> redis.Value needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let (_, is_cluster) = known_primaries(pools, connection)?
+    if !is_cluster { return pool_run(pools, connection, "", command)? }
+    let asked = with_client(pools, connection, address) { mut client => try client.cmd(command) }?
+    match move asked { .Ok(reply) => reply, .Err(e) => fail .Redis(e) }
 }

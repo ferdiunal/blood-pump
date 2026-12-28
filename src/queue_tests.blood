@@ -269,11 +269,3 @@ test "obliterating leaves nothing behind" {
         assert (try queue.counts()) is .Err(.ConnectionClosed)
     }
 }
-
-test "workers are recognised by their connection name" {
-    let keys = Keys { name: "q" }
-    let list = "id=1 name=bull:cQ== addr=a\nid=2 name=bull:cQ==:w:fast addr=b\nid=3 name=bull:cQ==:qe addr=c\nid=4 name= addr=d\n"
-    let workers = workers_in(list, keys)
-    assert [worker.name.clone() for worker in workers] == ["", "fast"].to_vec()
-    assert field(workers[1].fields, "addr") == "b"
-}

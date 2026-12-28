@@ -9,6 +9,9 @@ pub struct QueueOptions {
     pub prefix: str = "bull"
     /// Defaults for every job added through this queue.
     pub job: JobOptions = JobOptions {}
+    /// Do not note in the queue's metadata which library opened it, for tools
+    /// that only look.
+    pub skip_meta_update: bool = false
 }
 
 /// Adds jobs to a queue and inspects or manages those in it.
@@ -45,8 +48,10 @@ pub fn Queue.on(connection: Connection, name: str, options: QueueOptions = Queue
     check_queue_name(name)?
     check_prefix(options.prefix)?
     let keys = Keys { prefix: options.prefix.clone(), name: name.clone() }
-    let meta = keys.key("meta")
-    let _ = Redis.run(connection, meta, [.Str("HSET"), text_arg(meta), .Str("library"), .Str(LIBRARY_VERSION)])?
+    if !options.skip_meta_update {
+        let meta = keys.key("meta")
+        let _ = Redis.run(connection, meta, [.Str("HSET"), text_arg(meta), .Str("library"), .Str(LIBRARY_VERSION)])?
+    }
     Queue { name: name.clone(), keys, connection, defaults: options.job.clone() }
 }
 
@@ -219,43 +224,6 @@ pub fn Queue.counts_by_priority(queue: Queue, priorities: [u64]) -> Map<u64, u64
     let counts: Map<u64, u64> = Map.new()
     for i in 0..std.num.min(reply.len(), priorities.len()) { counts.insert(priorities[i], reply_u64(reply[i])) }
     counts
-}
-
-/// The workers connected to this queue. Empty on servers without
-/// `CLIENT LIST`, as some hosted ones are.
-pub fn Queue.workers(queue: Queue) -> Vec<WorkerInfo> needs { Redis } fails { Error } {
-    let replies = match try Redis.run_on_primaries(queue.connection, [.Str("CLIENT"), .Str("LIST")]) {
-        .Ok(replies) => replies,
-        .Err(.Redis(.Server(_))) => return [],
-        .Err(e) => fail e,
-    }
-    // A worker shows up on whichever nodes it talks to; the fullest list wins.
-    let best: Vec<WorkerInfo> = []
-    for reply in replies {
-        let workers = workers_in(reply_text(reply) ?? "", queue.keys)
-        if workers.len() > best.len() { best = workers }
-    }
-    best
-}
-
-priv fn workers_in(list: str, keys: Keys) -> Vec<WorkerInfo> {
-    let unnamed = keys.client_name("")
-    let named = keys.client_name(":w:")
-    let workers: Vec<WorkerInfo> = []
-    for line in list.lines() {
-        let fields: Map<str, str> = Map.new()
-        for pair in line.split(" ") {
-            let at = pair.find("=") ?? continue
-            fields.insert(pair[0..at].clone(), pair[at + 1..pair.len()].clone())
-        }
-        let client = field(fields, "name")
-        if client == unnamed {
-            workers.push(WorkerInfo { name: "", fields })
-        } else if client.starts_with(named) {
-            workers.push(WorkerInfo { name: client[named.len()..client.len()].clone(), fields })
-        }
-    }
-    workers
 }
 
 /// Settings and state that apply to the whole queue.

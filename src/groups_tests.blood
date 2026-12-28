@@ -57,6 +57,7 @@ test "a group never exceeds its concurrency" {
         let queue = test_queue()?
         defer destroy(queue)
         queue.set_group_concurrency("vip", 3)?
+        assert queue.group("vip")?.concurrency is .Some(3) && queue.group("vip")?.rate_limit is .None
         assert queue.group_concurrency("vip")? == .Some(3) && queue.group_concurrency("a")? == .None
         add_grouped(queue, "a", "a", 6)?
         add_grouped(queue, "vip", "vip", 9)?
@@ -92,6 +93,7 @@ test "each group has its own rate limit" {
         let queue = test_queue()?
         defer destroy(queue)
         queue.set_group_rate_limit("b", RateLimit { max: 5, duration_ms: 1000 })?
+        assert queue.group("b")?.rate_limit is .Some(RateLimit { max: 5, duration_ms: 1000 })
         assert queue.group_rate_limit("b")? == .Some(RateLimit { max: 5, duration_ms: 1000 })
         add_grouped(queue, "a", "a", 3)?
         add_grouped(queue, "b", "b", 4)?
@@ -118,7 +120,7 @@ test "a processor can rate limit its group" {
             if job.name == "b1" {
                 let ttl = (try queue.group_rate_limit_ttl("a", 1)).unwrap_or(0)
                 let group = try queue.group("a")
-                if ttl == 0 || !(group is .Ok(GroupInfo { status: .RateLimited, waiting: 2, .. })) { return .Err(.Failed("not limited")) }
+                if ttl == 0 || !(group is .Ok(GroupInfo { status: .RateLimited, waiting: 2, until_ms: .Some(_), .. })) { return .Err(.Failed("not limited")) }
             }
             .Ok(json(job.name))
         }
@@ -136,7 +138,7 @@ test "a paused group is left out until resumed" {
         add_grouped(queue, "a", "a1")?
         add_grouped(queue, "b", "b1")?
         let info = queue.group("a")?
-        assert info.status is .Paused && info.waiting == 1 && info.active == 0
+        assert info.status is .Paused && info.waiting == 1 && info.active == 0 && info.until_ms is .None
         let worker = test_worker(queue)?
         defer worker.close()
         scope {

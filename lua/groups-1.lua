@@ -457,12 +457,27 @@ local function eachGroup(visit)
   for _, group in ipairs(rcall("SMEMBERS", pausedKey)) do visit(group, "paused") end
 end
 
--- Returns {id, status, waiting, running} for every group.
+-- {id, status, waiting, running, concurrency, rate limit, end of the status},
+-- the last three empty if there is none.
+local function describe(group, status)
+  local place = status == "limited" and limitedKey or status == "gathering" and gatheringKey
+  return {
+    group,
+    status,
+    rcall("ZCARD", jobsKey(group)),
+    tonumber(rcall("HGET", runningKey, group)) or 0,
+    rcall("HGET", concurrencyKey, group) or "",
+    rcall("HGET", limitsKey, group) or "",
+    place and rcall("ZSCORE", place, group) or "",
+  }
+end
+
+-- Describes every group.
 function operations.list()
   local result, seen = {}, {}
   local function add(group, status)
     seen[group] = true
-    result[#result + 1] = {group, status, rcall("ZCARD", jobsKey(group)), tonumber(rcall("HGET", runningKey, group)) or 0}
+    result[#result + 1] = describe(group, status)
   end
   eachGroup(add)
   -- The last jobs of a group may be running.
@@ -472,7 +487,6 @@ function operations.list()
   return result
 end
 
--- [[list]] for a single group.
 function operations.describe(group)
   local status = "idle"
   if rcall("SISMEMBER", pausedKey, group) == 1 then
@@ -486,7 +500,7 @@ function operations.describe(group)
   elseif rcall("ZSCORE", gatheringKey, group) then
     status = "gathering"
   end
-  return {group, status, rcall("ZCARD", jobsKey(group)), tonumber(rcall("HGET", runningKey, group)) or 0}
+  return describe(group, status)
 end
 
 function operations.jobs(group, first, last)

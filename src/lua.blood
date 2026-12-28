@@ -4370,7 +4370,7 @@ return "unknown"
 priv const SCRIPT_GROUPS: Script = Script {
     name: "groups"
     keys: 1
-    sha: "193c57f812eb9147da8475cd67777452ecce9239"
+    sha: "55b61b6d7d2e95ff62876c54b411aa59b6cd397f"
     source: r#"--[[
   Groups, which BullMQ's own scripts know nothing about.
 
@@ -4830,12 +4830,27 @@ local function eachGroup(visit)
   for _, group in ipairs(rcall("SMEMBERS", pausedKey)) do visit(group, "paused") end
 end
 
--- Returns {id, status, waiting, running} for every group.
+-- {id, status, waiting, running, concurrency, rate limit, end of the status},
+-- the last three empty if there is none.
+local function describe(group, status)
+  local place = status == "limited" and limitedKey or status == "gathering" and gatheringKey
+  return {
+    group,
+    status,
+    rcall("ZCARD", jobsKey(group)),
+    tonumber(rcall("HGET", runningKey, group)) or 0,
+    rcall("HGET", concurrencyKey, group) or "",
+    rcall("HGET", limitsKey, group) or "",
+    place and rcall("ZSCORE", place, group) or "",
+  }
+end
+
+-- Describes every group.
 function operations.list()
   local result, seen = {}, {}
   local function add(group, status)
     seen[group] = true
-    result[#result + 1] = {group, status, rcall("ZCARD", jobsKey(group)), tonumber(rcall("HGET", runningKey, group)) or 0}
+    result[#result + 1] = describe(group, status)
   end
   eachGroup(add)
   -- The last jobs of a group may be running.
@@ -4845,7 +4860,6 @@ function operations.list()
   return result
 end
 
--- [[list]] for a single group.
 function operations.describe(group)
   local status = "idle"
   if rcall("SISMEMBER", pausedKey, group) == 1 then
@@ -4859,7 +4873,7 @@ function operations.describe(group)
   elseif rcall("ZSCORE", gatheringKey, group) then
     status = "gathering"
   end
-  return {group, status, rcall("ZCARD", jobsKey(group)), tonumber(rcall("HGET", runningKey, group)) or 0}
+  return describe(group, status)
 end
 
 function operations.jobs(group, first, last)
@@ -9265,7 +9279,7 @@ return 0
 priv const SCRIPT_TAKE_BATCH: Script = Script {
     name: "takeBatch"
     keys: 12
-    sha: "6da7579397ae078d1fb16d8a8acac48eb7d445ec"
+    sha: "02f4d9f2f270c45576f686421965ac17bca05ee0"
     source: r#"--[[
   Takes several jobs at once. This is not one of BullMQ's scripts, but it runs
   them, together with the one for groups, as a single step.
@@ -9739,12 +9753,27 @@ local function eachGroup(visit)
   for _, group in ipairs(rcall("SMEMBERS", pausedKey)) do visit(group, "paused") end
 end
 
--- Returns {id, status, waiting, running} for every group.
+-- {id, status, waiting, running, concurrency, rate limit, end of the status},
+-- the last three empty if there is none.
+local function describe(group, status)
+  local place = status == "limited" and limitedKey or status == "gathering" and gatheringKey
+  return {
+    group,
+    status,
+    rcall("ZCARD", jobsKey(group)),
+    tonumber(rcall("HGET", runningKey, group)) or 0,
+    rcall("HGET", concurrencyKey, group) or "",
+    rcall("HGET", limitsKey, group) or "",
+    place and rcall("ZSCORE", place, group) or "",
+  }
+end
+
+-- Describes every group.
 function operations.list()
   local result, seen = {}, {}
   local function add(group, status)
     seen[group] = true
-    result[#result + 1] = {group, status, rcall("ZCARD", jobsKey(group)), tonumber(rcall("HGET", runningKey, group)) or 0}
+    result[#result + 1] = describe(group, status)
   end
   eachGroup(add)
   -- The last jobs of a group may be running.
@@ -9754,7 +9783,6 @@ function operations.list()
   return result
 end
 
--- [[list]] for a single group.
 function operations.describe(group)
   local status = "idle"
   if rcall("SISMEMBER", pausedKey, group) == 1 then
@@ -9768,7 +9796,7 @@ function operations.describe(group)
   elseif rcall("ZSCORE", gatheringKey, group) then
     status = "gathering"
   end
-  return {group, status, rcall("ZCARD", jobsKey(group)), tonumber(rcall("HGET", runningKey, group)) or 0}
+  return describe(group, status)
 end
 
 function operations.jobs(group, first, last)
