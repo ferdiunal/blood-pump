@@ -217,11 +217,43 @@ priv fn connect_once(dial: Dial) -> redis.Client needs { std.sys.Net, std.sys.Dn
         let roots = try { tls.TrustStore.from_pem(dial.options.root_certificates)? } catch { e => fail redis.Error.Tls("$e") }
         redis.Client.connect_with_roots(dial.config, move roots)?
     }
-    if !dial.options.client_name.is_empty() {
-        // Some hosted servers refuse this, and nothing but listings needs it.
-        let _ = try client.cmd([.Str("CLIENT"), .Str("SETNAME"), .Str(dial.options.client_name.clone())])
+    match try prepare(mut client, dial.options.client_name, SCRIPTS) {
+        .Ok(_) => client,
+        .Err(e) => {
+            client.close()
+            fail e
+        }
     }
-    client
+}
+
+/// Names a new connection and loads what its server lacks of `scripts`.
+///
+/// One that was missing in a transaction would not stop those after it, which
+/// must not run first. A server only loses scripts when it restarts or another
+/// takes over, and then there are new connections.
+priv fn prepare(mut client: redis.Client, name: str, scripts: [Script]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+    let query: Vec<redis.Arg> = [.Str("SCRIPT"), .Str("EXISTS")]
+    for script in scripts { query.push(.Str(script.sha.clone())) }
+    let asked = redis.Pipeline.new()
+    asked.cmd(query)
+    if !name.is_empty() { asked.cmd([.Str("CLIENT"), .Str("SETNAME"), .Str(name.clone())]) }
+    // Some hosted servers refuse either. Names are only for listings, and
+    // scripts are also loaded when they turn out to be missing.
+    let replies = client.exec_pipeline(move asked)?
+    if replies[0] is .Err(e) {
+        if e.is_loading() { fail .Server(e.clone()) }
+        return
+    }
+    let missing: Vec<str> = []
+    if replies[0] is .Ok(.Array(known)) {
+        for i in 0..scripts.len() {
+            if i >= known.len() || known[i] != .Int(1) { missing.push(scripts[i].source.clone()) }
+        }
+    }
+    if missing.is_empty() { return }
+    let loading = redis.Pipeline.new()
+    for source in move missing { loading.cmd([.Str("SCRIPT"), .Str("LOAD"), .Str(move source)]) }
+    let _ = client.exec_pipeline(move loading)?
 }
 
 priv fn is_worth_retrying(error: redis.Error) -> bool {

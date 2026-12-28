@@ -35,6 +35,13 @@ test "scripts can be loaded ahead of a pipeline" {
     }
 }
 
+test "a new connection loads the scripts that its server lacks" {
+    provide { std.sys.Host, Redis.Live } {
+        let connection = Redis.open(test_connection())?
+        for script in SCRIPTS { assert is_loaded(connection, script)? }
+    }
+}
+
 test "negative replies become script errors" {
     provide { std.sys.Host, Redis.Live } {
         let connection = Redis.open(test_connection())?
