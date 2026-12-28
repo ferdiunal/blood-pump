@@ -60,14 +60,40 @@ pub shareable service Redis {
     fn primaries(connection: Connection) -> Vec<str> fails { Error }
     /// Runs one command on the node at one of the addresses from `primaries`.
     fn run_on(connection: Connection, address: str, command: [redis.Arg]) -> redis.Value fails { Error }
+    /// Opens a connection to the node of `key` that takes commands ahead of
+    /// the replies to earlier ones. It is closed with `connection` at the
+    /// latest. `.None` where there is none to be had: over TLS.
+    ///
+    /// One task may send while another receives, but no two do the same at
+    /// once. A cluster's redirects come back as they are, to be followed on
+    /// the pool with [[Redis.run]].
+    fn line_open(connection: Connection, key: str) -> Option<Line> fails { Error }
+    /// Sends commands without waiting for the replies. A failure closes the
+    /// line, and says nothing about how many of the commands got through.
+    fn line_send(line: Line, commands: [Vec<redis.Arg>]) fails { Error }
+    /// Waits for the next `count` replies, which come in the order of their
+    /// commands. A failure closes the line: also that no reply came within
+    /// the connection's `response_timeout_ms`, or that the task was cancelled.
+    fn line_receive(line: Line, count: u64) -> Vec<Result<redis.Value, redis.ServerError>> fails { Error }
+    /// Closes the line. A task that waits for replies on it fails soon.
+    fn line_close(line: Line)
 }
 
 pub layer Redis.Live: Redis needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let pools: Pools = pools_new()
     defer pools_close(move pools)
+    let lines: Lines = lines_new()
+    defer lines_close(move lines)
 
     fn open(options: ConnectionOptions) -> Connection fails { Error } { pool_open(pools, options)? }
-    fn close(connection: Connection) { pool_close(pools, connection) }
+    fn close(connection: Connection) {
+        lines_close_of(lines, connection)
+        pool_close(pools, connection)
+    }
+    fn line_open(connection: Connection, key: str) -> Option<Line> fails { Error } { line_open(pools, lines, connection, key)? }
+    fn line_send(line: Line, commands: [Vec<redis.Arg>]) fails { Error } { line_send(lines, line, commands)? }
+    fn line_receive(line: Line, count: u64) -> Vec<Result<redis.Value, redis.ServerError>> fails { Error } { line_receive(lines, line, count)? }
+    fn line_close(line: Line) { line_close(lines, line) }
     fn run(connection: Connection, key: str, command: [redis.Arg]) -> redis.Value fails { Error } { pool_run(pools, connection, key, command)? }
     fn run_all(connection: Connection, key: str, commands: [Vec<redis.Arg>], atomic: bool) -> Vec<Result<redis.Value, redis.ServerError>> fails { Error } { pool_run_all(pools, connection, key, commands, atomic)? }
     fn primaries(connection: Connection) -> Vec<str> fails { Error } { pool_primaries(pools, connection)? }

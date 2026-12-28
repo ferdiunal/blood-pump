@@ -1,0 +1,367 @@
+/// Connections that take commands ahead of the replies to earlier ones.
+///
+/// A pooled connection carries one round trip at a time: whoever sends on it
+/// waits for the reply. On a line, a task sends the next commands while Redis
+/// still works on the last ones, and reads the replies later, in order. That
+/// keeps Redis busy from a single thread.
+///
+/// A line has two halves over one socket: one task may send while another
+/// waits for replies. The socket is closed once both halves are at rest.
+namespace bullmq
+
+/// Identifies a line opened with [[Redis.line_open]].
+@derive(Copy, Eq, Show)
+pub struct Line { priv serial: u64 }
+
+/// Most bytes to read at once.
+priv const READ_CHUNK: u64 = 65_536
+
+/// The reading half of a connection. Its socket belongs to the other half.
+priv struct Inward {
+    /// A second handle on the socket, which is never closed through it.
+    priv fd: std.os.Fd
+    priv poller: std.sys.Poller
+    priv events: Vec<std.sys.PollEvent>
+    priv decoder: redis.Decoder
+    priv received: std.bytes.Bytes
+    /// How much of `received` has been decoded.
+    priv at: u64
+    /// How long to wait for a reply, or zero for ever.
+    priv timeout_ms: u64
+}
+
+priv fn io_failure(error: std.sys.IoError) -> redis.Error { .Io("$error") }
+
+priv fn open_socket(host: str, port: u16, timeout_ms: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { redis.Error } {
+    let timeout: Option<std.os.Timespec> = if timeout_ms == 0 {
+        .None
+    } else {
+        .Some(std.os.Timespec { sec: (timeout_ms / 1000).to_i64(), nsec: ((timeout_ms % 1000) * 1_000_000).to_i64() })
+    }
+    let addresses: Vec<str> = if (try std.sys.IpAddr.parse(host)).is_ok() {
+        [host.clone()]
+    } else {
+        try { std.sys.Dns.resolve(host)? } catch { e => fail .Io("$e") }
+    }
+    let failure: redis.Error = .Io("no address for $host")
+    for address in addresses {
+        let ip = match try std.sys.IpAddr.parse(address) {
+            .Ok(ip) => ip,
+            .Err(_) => continue,
+        }
+        match try std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), timeout) {
+            .Ok(fd) => return fd,
+            .Err(e) => failure = if e.kind is .TimedOut { .Timeout("connection timed out") } else { io_failure(e) },
+        }
+    }
+    fail failure
+}
+
+/// Connects and signs in as the pooled connections do. Returns the socket,
+/// for sending, and the half that reads from it.
+priv fn wire_open(config: redis.Config, name: str) -> (std.os.Fd, Inward) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+    let fd = open_socket(config.host, config.port, config.connect_timeout_ms)?
+    let poller = match try std.sys.Poll.open() {
+        .Ok(poller) => poller,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail io_failure(e)
+        }
+    }
+    let inward = Inward {
+        fd: std.os.from_raw(fd.borrow().raw_fd())
+        poller
+        events: []
+        decoder: redis.Decoder.new()
+        received: std.bytes.Bytes.new()
+        at: 0
+        timeout_ms: config.read_timeout_ms
+    }
+    match try sign_in(fd, mut inward, config, name) {
+        .Ok(_) => (fd, inward),
+        .Err(e) => {
+            wire_close(.Some(fd), .Some(inward))
+            fail e
+        }
+    }
+}
+
+priv fn sign_in(fd: std.os.Fd, mut inward: Inward, config: redis.Config, name: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+    try {
+        std.sys.Poll.register_fd(mut inward.poller, inward.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    } catch { e => fail io_failure(e) }
+    let commands: Vec<Vec<redis.Arg>> = []
+    if !config.password.is_empty() {
+        let auth: Vec<redis.Arg> = [.Str("AUTH")]
+        if !config.username.is_empty() { auth.push(.Str(config.username.clone())) }
+        auth.push(.Str(config.password.clone()))
+        commands.push(auth)
+    }
+    if config.db != 0 { commands.push([.Str("SELECT"), .Uint(config.db.to_u64())]) }
+    let must_pass = commands.len()
+    // Some hosted servers refuse names, which are only for listings.
+    if !name.is_empty() { commands.push([.Str("CLIENT"), .Str("SETNAME"), .Str(name.clone())]) }
+    if commands.is_empty() { return }
+    wire_send(fd, commands)?
+    let replies = wire_receive(mut inward, commands.len())?
+    for i in 0..must_pass {
+        if replies[i] is .Err(e) { fail .Server(e.clone()) }
+    }
+}
+
+/// Closes a connection through the halves that are at hand. The socket is
+/// closed with the half that sends.
+priv fn wire_close(move outward: Option<std.os.Fd>, move inward: Option<Inward>) needs { std.sys.Net, std.sys.Poll } {
+    match move inward {
+        .Some(half) => {
+            let Inward { fd, poller, .. } = move half
+            let _ = try std.sys.Poll.close(mut poller)
+            let _ = std.os.into_raw(move fd)
+        }
+        .None => {}
+    }
+    match move outward {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => {}
+    }
+}
+
+/// Sends commands without waiting for their replies.
+priv fn wire_send(fd: std.os.Fd, commands: [Vec<redis.Arg>]) needs { std.sys.Net } fails { redis.Error } {
+    let out = std.bytes.Bytes.new()
+    for command in commands { redis.encode_cmd_args(mut out, command) }
+    try { std.sys.Net.send(fd, out.view_of())? } catch { e => fail io_failure(e) }
+}
+
+/// Reads the next `count` replies, in the order of their commands.
+priv fn wire_receive(mut inward: Inward, count: u64) -> Vec<Result<redis.Value, redis.ServerError>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+    let replies: Vec<Result<redis.Value, redis.ServerError>> = Vec.with_capacity(count)
+    let deadline_ns = if inward.timeout_ms == 0 { std.u64.MAX } else { std.sys.Clock.now() + inward.timeout_ms * 1_000_000 }
+    while replies.len() < count {
+        while replies.len() < count && inward.at < inward.received.len() {
+            let at = inward.at
+            let value = inward.decoder.decode_value(inward.received.view_of(), mut at)?
+            inward.at = at
+            match move value {
+                .None => break,
+                .Some(reply) => match reply.unwrap_attributed() {
+                    // Nothing was subscribed to.
+                    .Push(_) => {}
+                    .SimpleError(e) => replies.push(.Err(e)),
+                    .BulkError(e) => replies.push(.Err(e)),
+                    other => replies.push(.Ok(other)),
+                },
+            }
+        }
+        if replies.len() == count { break }
+        if inward.at == inward.received.len() {
+            inward.received.clear()
+            inward.at = 0
+        } else if inward.at >= READ_CHUNK {
+            // Under steady load there is always the start of a next reply.
+            inward.received.consume(inward.at)
+            inward.at = 0
+        }
+        read_more(mut inward, deadline_ns)?
+    }
+    replies
+}
+
+/// Waits for bytes and appends them to what was received.
+priv fn read_more(mut inward: Inward, deadline_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+    while true {
+        if std.tasks.scope_cancelled() { fail .Closed }
+        let wait_ns: Option<u64> = if deadline_ns == std.u64.MAX {
+            .None
+        } else {
+            let now = std.sys.Clock.now()
+            if now >= deadline_ns { fail .Timeout("read timed out") }
+            .Some(deadline_ns - now)
+        }
+        inward.events.clear()
+        let ready = match try std.sys.Poll.wait(mut inward.poller, mut inward.events, wait_ns) {
+            .Ok(ready) => ready,
+            .Err(e) => if e.is_interrupted() { continue } else { fail io_failure(e) },
+        }
+        if ready == 0 { continue }
+        match try std.sys.Net.recv_upto(inward.fd, mut inward.received, READ_CHUNK) {
+            .Ok(0) => fail .Protocol(.UnexpectedEof),
+            .Ok(_) => return,
+            .Err(e) => if e.is_interrupted() { continue } else { fail io_failure(e) },
+        }
+    }
+}
+
+priv struct LineSlot {
+    priv serial: u64
+    /// The pool it was opened for, which closes it.
+    priv pool: u64
+    /// The socket, to end the connection while a task uses a half of it.
+    priv raw: i32
+    /// Gone while a task sends.
+    priv outward: Option<std.os.Fd>
+    /// Gone while a task receives.
+    priv inward: Option<Inward>
+    /// Closed or failed: it only waits for its halves to come back.
+    priv is_over: bool
+}
+
+priv struct LinesState {
+    priv slots: Vec<LineSlot>
+    priv next_serial: u64
+}
+
+priv struct Lines { priv state: std.sync.Shared<std.sync.Mutex<LinesState>> }
+
+priv fn lines_new() -> Lines {
+    Lines { state: std.sync.Shared.new_mutex<LinesState>(LinesState { slots: [], next_serial: 1 }) }
+}
+
+priv fn lines_close(move lines: Lines) needs { std.sys.Net, std.sys.Poll } {
+    let Lines { state } = move lines
+    std.sync.Shared.release_mutex_with<LinesState>(move state) { move state =>
+        let LinesState { slots, .. } = move state
+        for slot in move slots { slot_close(move slot) }
+    }
+}
+
+priv fn slot_close(move slot: LineSlot) needs { std.sys.Net, std.sys.Poll } {
+    let LineSlot { outward, inward, .. } = move slot
+    wire_close(move outward, move inward)
+}
+
+/// Opens a line to the node that serves `key`, or `.None` where there are no
+/// lines: over TLS.
+priv fn line_open(pools: Pools, lines: Lines, connection: Connection, key: str) -> Option<Line> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let dial = dial_settings(pools, connection, node_for(pools, connection, key)?)?
+    if !(dial.config.tls is .Disable) { return .None }
+    let (fd, inward) = try { wire_open(dial.config, dial.options.client_name)? } catch { e => fail .Redis(e) }
+    let raw = fd.borrow().raw_fd()
+    let serial = std.sync.Shared.with_mutex(lines.state) { mut state =>
+        state.next_serial += 1
+        state.next_serial - 1
+    }
+    let opened: Vec<LineSlot> = []
+    opened.push_linear(LineSlot { serial, pool: connection.serial, raw, outward: .Some(fd), inward: .Some(inward), is_over: false })
+    std.sync.Shared.with_mutex(lines.state) { mut state =>
+        while opened.try_pop() is .Some(slot) { state.slots.push_linear(slot) }
+    }
+    for left in move opened { slot_close(move left) }
+    .Some(Line { serial })
+}
+
+/// The place of a line that is in use, or why it cannot be used.
+priv fn slot_index(state: LinesState, line: Line) -> u64 fails { Error } {
+    let .Some(index) = state.slots.find_index({ slot => slot.serial == line.serial }) else { fail .ConnectionClosed }
+    if state.slots[index].is_over { fail .ConnectionClosed }
+    index
+}
+
+priv fn in_use() -> Error { .InvalidConfig("Another task is using this half of the line") }
+
+/// Takes the sending half of the line for the calling task alone.
+priv fn take_outward(lines: Lines, line: Line) -> std.os.Fd fails { Error } {
+    let taken: Result<Option<std.os.Fd>, Error> = std.sync.Shared.with_mutex(lines.state) { mut state =>
+        match try slot_index(state, line) {
+            .Ok(index) => .Ok(std.mem.replace(mut state.slots[index].outward, .None)),
+            .Err(e) => .Err(e),
+        }
+    }
+    match move taken? {
+        .Some(fd) => fd,
+        .None => fail in_use(),
+    }
+}
+
+/// Takes the reading half of the line for the calling task alone.
+priv fn take_inward(lines: Lines, line: Line) -> Inward fails { Error } {
+    let taken: Result<Option<Inward>, Error> = std.sync.Shared.with_mutex(lines.state) { mut state =>
+        match try slot_index(state, line) {
+            .Ok(index) => .Ok(std.mem.replace(mut state.slots[index].inward, .None)),
+            .Err(e) => .Err(e),
+        }
+    }
+    match move taken? {
+        .Some(inward) => inward,
+        .None => fail in_use(),
+    }
+}
+
+/// Ends the connection of a line whose halves may be in use. The server
+/// closes it in turn, which whoever waits for replies sees.
+priv fn slot_end(mut slot: LineSlot) needs { std.sys.Net } {
+    if slot.is_over { return }
+    slot.is_over = true
+    let handle = std.os.from_raw(slot.raw)
+    let _ = try std.sys.Net.shutdown_write(handle)
+    let _ = std.os.into_raw(move handle)
+}
+
+/// Takes the line off the list once both its halves are back and it is over.
+priv fn take_over(mut state: LinesState, index: u64) -> Option<LineSlot> {
+    let slot = state.slots[index]
+    if !slot.is_over || slot.outward is .None || slot.inward is .None { return .None }
+    state.slots.try_remove(index)
+}
+
+/// Returns the halves at hand. After a failure, the line is over.
+///
+/// A line is only taken off the list with both halves, so that of a half in
+/// use is still there.
+priv fn put_halves(lines: Lines, line: Line, move outward: Option<std.os.Fd>, move inward: Option<Inward>, failed: bool) needs { std.sys.Net, std.sys.Poll } {
+    let over: Option<LineSlot> = std.sync.Shared.with_mutex(lines.state) { mut state =>
+        let .Some(index) = state.slots.find_index({ slot => slot.serial == line.serial }) else { return .None }
+        if outward is .Some(_) { std.mem.swap(mut state.slots[index].outward, mut outward) }
+        if inward is .Some(_) { std.mem.swap(mut state.slots[index].inward, mut inward) }
+        if failed { slot_end(mut state.slots[index]) }
+        take_over(mut state, index)
+    }
+    wire_close(move outward, move inward)
+    match move over {
+        .Some(slot) => slot_close(move slot),
+        .None => {}
+    }
+}
+
+/// Closes a line. A task that waits for replies on it fails soon.
+priv fn line_close(lines: Lines, line: Line) needs { std.sys.Net, std.sys.Poll } {
+    let over: Option<LineSlot> = std.sync.Shared.with_mutex(lines.state) { mut state =>
+        let .Some(index) = state.slots.find_index({ slot => slot.serial == line.serial }) else { return .None }
+        slot_end(mut state.slots[index])
+        take_over(mut state, index)
+    }
+    match move over {
+        .Some(slot) => slot_close(move slot),
+        .None => {}
+    }
+}
+
+/// Closes the lines of a pool that is being closed.
+priv fn lines_close_of(lines: Lines, connection: Connection) needs { std.sys.Net, std.sys.Poll } {
+    let serials: Vec<u64> = std.sync.Shared.with_mutex(lines.state) { mut state =>
+        [slot.serial for slot in state.slots if slot.pool == connection.serial]
+    }
+    for serial in serials { line_close(lines, Line { serial }) }
+}
+
+/// Sends commands on a line. A failure closes the line.
+priv fn line_send(lines: Lines, line: Line, commands: [Vec<redis.Arg>]) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let fd = take_outward(lines, line)?
+    let sent = try wire_send(fd, commands)
+    put_halves(lines, line, .Some(fd), .None, sent.is_err())
+    match move sent {
+        .Ok(_) => {}
+        .Err(e) => fail .Redis(e),
+    }
+}
+
+/// Reads the next `count` replies of a line. A failure closes the line.
+priv fn line_receive(lines: Lines, line: Line, count: u64) -> Vec<Result<redis.Value, redis.ServerError>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let inward = take_inward(lines, line)?
+    let received = try wire_receive(mut inward, count)
+    put_halves(lines, line, .None, .Some(inward), received.is_err())
+    match move received {
+        .Ok(replies) => replies,
+        .Err(e) => fail .Redis(e),
+    }
+}

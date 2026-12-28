@@ -207,15 +207,16 @@ The dashboard only looks: it cannot change jobs or queues. It has no login, so i
 
 Redis runs one command at a time, so a busy queue is as fast as Redis gets through its jobs. A worker here is built to keep Redis working and to stay out of its way:
 
-- **Quick jobs end many at a time.** A slot that has processed a job does not wait for Redis. It goes on with the next job, and the slot that runs out of jobs ends all of them in one round trip, which also brings the next ones. Two slots take turns at this, so that Redis has the jobs of one to work on while those of the other are processed. Redis then reads five or more commands at once instead of one, and the worker's threads sleep and wake once per round trip instead of once per job.
-- **Jobs that take a tenth of a millisecond or more get a slot each**, as `concurrency` promises. A job that turns out slow among quick ones holds the others up for one round trip at most.
+- **Quick jobs end many at a time.** A slot that has processed a job does not wait for Redis. It goes on with the next job, and when it runs out of jobs it ends all of them in one round trip, which also brings the next ones. Redis then reads five or more commands at once instead of one.
+- **One connection takes commands ahead of the replies.** The worker sends what ends a batch of jobs and reads the replies later, after it has processed the next batch and sent that too. So Redis always has work, and a single slot does all of it for quick jobs: no thread sleeps and wakes for each job. This connection is the worker's own, next to the pool. If it fails, the worker goes on with the pool and opens a new one after a second.
+- **Jobs that take 50 microseconds or more get a slot each**, as `concurrency` promises. A job that turns out slow among quick ones holds the others up for a few milliseconds at most.
 - **A lost reply does not strand a job.** If the connection breaks while jobs are being ended, the worker ends them again. If Redis had ended them already and handed out the next jobs, the worker finds those by its lock token and processes them. Without that, they would stay active until their locks expire, and count as stalled.
 
 ## Know before you use it
 
 - **At least once:** a job whose worker dies, or cannot renew its lock, runs again. Make processors safe to repeat.
 - **Clusters:** all keys of a queue must be on one node. Use a prefix with a hash tag, such as `prefix: "{bull}"`, for queues, workers, flows and events alike.
-- **TLS:** version 1.3 only and without client certificates, which Blood's TLS package does not have. Blood's TLS has not been audited. Stopping an idle worker takes up to a second over TLS.
+- **TLS:** version 1.3 only and without client certificates, which Blood's TLS package does not have. Blood's TLS has not been audited. Stopping an idle worker takes up to a second over TLS. A worker has no connection of its own over TLS: there, two slots take turns at ending quick jobs, each on a connection of the pool.
 - **Sentinel** is not supported.
 - **Lost connections:** a worker waits for Redis and goes on. Elsewhere, a command on a connection that broke fails, and the caller decides whether to repeat it. A connection left alone for 5 seconds is tested before use.
 - **Cron time zones** are read from the system's time zone database, which small container images may lack. UTC, the default, needs none.

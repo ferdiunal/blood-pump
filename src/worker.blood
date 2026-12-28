@@ -126,6 +126,8 @@ pub struct Worker {
     priv desk: std.sync.Mutex<Desk>
     /// One message for each slot that is to wake up.
     priv calls: std.sync.Channel<()>
+    /// Never carries anything: slots wait on it for a while, or for its end.
+    priv naps: std.sync.Channel<()>
     /// Claims that may hold jobs, because the reply to taking them got lost.
     priv doubts: std.sync.Mutex<Vec<Claim>>
     /// Holds one message at most: look at the state again.
@@ -187,6 +189,7 @@ pub fn Worker.open(queue: str, options: WorkerOptions = WorkerOptions {}) -> Wor
         active: std.sync.Mutex.new([])
         desk: std.sync.Mutex.new(desk_new())
         calls: std.sync.Channel.unbounded<()>()
+        naps: std.sync.Channel.unbounded<()>()
         doubts: std.sync.Mutex.new([])
         changes: std.sync.Channel.new<()>(1)
         events: std.sync.Channel.new<WorkerEvent>(std.num.max(options.event_buffer, 1))
@@ -196,12 +199,13 @@ pub fn Worker.open(queue: str, options: WorkerOptions = WorkerOptions {}) -> Wor
 /// Closes the connections of a worker that is not running. Stop one that is
 /// with [[Worker.stop]] first.
 pub fn Worker.close(move worker: Worker) needs { Redis } {
-    let Worker { connection, blocking, active, desk, calls, doubts, changes, events, .. } = move worker
+    let Worker { connection, blocking, active, desk, calls, naps, doubts, changes, events, .. } = move worker
     let left = std.sync.Mutex.into_inner(move active)
     for job in move left { forget(move job) }
     let _ = std.sync.Mutex.into_inner(move desk)
     let _ = std.sync.Mutex.into_inner(move doubts)
     std.sync.Channel.release(move calls)
+    std.sync.Channel.release(move naps)
     std.sync.Channel.release(move changes)
     std.sync.Channel.release(move events)
     Redis.close(connection)
@@ -243,6 +247,8 @@ priv fn run_slots(
     let done = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move done)
     emit(worker, .Ready)
+    // Batches end their jobs themselves.
+    if batching is .None { find_line(worker) }
     scope {
         let renewal: std.tasks.Task<(), std.tasks.NoError> = fork { renew_locks(worker, done) }
         let stalled: std.tasks.Task<(), std.tasks.NoError> = fork { check_stalled(worker, done) }
@@ -268,7 +274,9 @@ priv fn run_slots(
         }
         worker.desk.with { mut desk => desk.is_closed = true }
         worker.calls.close()
+        worker.naps.close()
         for slot in move slots { slot.join_ok() }
+        close_line(worker)
         done.notify_all()
         renewal.join_ok()
         stalled.join_ok()

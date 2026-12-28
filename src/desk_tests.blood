@@ -35,26 +35,26 @@ test "quick jobs share two round trips, and slow ones do not wait" {
         let worker = test_worker(queue)?
         defer worker.close()
         hand_in(worker, ending_of(queue, "1", false))
-        assert ended_count(next_step(worker, false)) == .Some(1)
+        assert ended_count(next_step(worker, .Straight)) == .Some(1)
         hand_in(worker, ending_of(queue, "2", false))
-        assert ended_count(next_step(worker, false)) == .Some(1)
+        assert ended_count(next_step(worker, .Straight)) == .Some(1)
         // Both are under way: the third waits for one to come back.
         hand_in(worker, ending_of(queue, "3", false))
-        assert next_step(worker, false) is .Sleep
+        assert next_step(worker, .Straight) is .Sleep
         assert worker.desk.with({ mut desk => desk.idle == 1 && desk.trips == 2 })
         // A job that took long goes at once, and takes along what is there.
         hand_in(worker, ending_of(queue, "4", true))
-        assert ended_count(next_step(worker, false)) == .Some(2)
+        assert ended_count(next_step(worker, .Straight)) == .Some(2)
         assert worker.desk.with({ mut desk => desk.slow == 0 && desk.ended.is_empty() })
         // The one that comes back takes what has gathered.
         hand_in(worker, ending_of(queue, "5", false))
         hand_in(worker, ending_of(queue, "6", false))
-        assert next_step(worker, false) is .Sleep
+        assert next_step(worker, .Straight) is .Sleep
         let nothing: Vec<Taken> = []
         let none: Vec<Ending> = []
-        come_back(worker, mut nothing, mut none)
-        come_back(worker, mut nothing, mut none)
-        assert ended_count(next_step(worker, false)) == .Some(2)
+        come_back(worker, mut nothing, mut none, .Pooled)
+        come_back(worker, mut nothing, mut none, .Pooled)
+        assert ended_count(next_step(worker, .Straight)) == .Some(2)
     }
 }
 
@@ -66,8 +66,8 @@ test "a round trip takes as many jobs as fit, and a full one does not wait" {
         defer worker.close()
         worker.desk.with { mut desk => desk.trips = SHARED_TRIPS }
         for i in 0..MAX_TOGETHER + 8 { hand_in(worker, ending_of(queue, "$i", false)) }
-        assert ended_count(next_step(worker, false)) == .Some(MAX_TOGETHER)
-        assert next_step(worker, false) is .Sleep
+        assert ended_count(next_step(worker, .Straight)) == .Some(MAX_TOGETHER)
+        assert next_step(worker, .Straight) is .Sleep
         assert worker.desk.with({ mut desk => desk.ended.len() == 8 && desk.ended[0].job.id == "$MAX_TOGETHER" })
     }
 }
@@ -81,23 +81,23 @@ test "a slot that starts a job leaves the rest to one that is awake" {
         // Nobody else is awake: it calls a slot, once.
         worker.desk.with { mut desk => desk.idle = 3 }
         put_taken(worker, queue, 3, false)
-        assert is_start(next_step(worker, false))
+        assert is_start(next_step(worker, .Straight))
         assert worker.desk.with({ mut desk => desk.called == 1 && desk.idle == 2 })
-        assert is_start(next_step(worker, false))
+        assert is_start(next_step(worker, .Straight))
         assert worker.desk.with({ mut desk => desk.called == 1 })
         // The last job leaves nothing behind.
-        assert is_start(next_step(worker, true))
+        assert is_start(next_step(worker, .Called))
         assert worker.desk.with({ mut desk => desk.called == 0 && desk.idle == 2 })
 
         // A slot on a round trip is back before a quick job is over.
         worker.desk.with { mut desk => desk.trips = 1 }
         put_taken(worker, queue, 2, false)
-        assert is_start(next_step(worker, false))
+        assert is_start(next_step(worker, .Straight))
         assert worker.desk.with({ mut desk => desk.called == 0 })
-        assert is_start(next_step(worker, false))
+        assert is_start(next_step(worker, .Straight))
         // That is too late for what waits behind a job that takes long.
         put_taken(worker, queue, 2, true)
-        assert is_start(next_step(worker, false))
+        assert is_start(next_step(worker, .Straight))
         assert worker.desk.with({ mut desk => desk.called == 1 && desk.idle == 1 })
     }
 }
@@ -110,15 +110,15 @@ test "a slot that holds all quick jobs shares them with the one it called" {
         defer worker.close()
         worker.desk.with { mut desk => desk.idle = 1 }
         put_taken(worker, queue, 4, false)
-        assert is_start(next_step(worker, false))
+        assert is_start(next_step(worker, .Straight))
         hand_in(worker, ending_of(queue, "0", false))
-        assert is_start(next_step(worker, false))
+        assert is_start(next_step(worker, .Straight))
         hand_in(worker, ending_of(queue, "1", false))
         // Half are done: their round trip starts, and the other slot does the rest.
-        assert ended_count(next_step(worker, false)) == .Some(2)
+        assert ended_count(next_step(worker, .Straight)) == .Some(2)
         assert worker.desk.with({ mut desk => desk.taken.len() == 2 && desk.trips == 1 })
-        assert is_start(next_step(worker, true))
-        assert is_start(next_step(worker, false))
+        assert is_start(next_step(worker, .Called))
+        assert is_start(next_step(worker, .Straight))
     }
 }
 
@@ -134,7 +134,7 @@ test "jobs that take long get a slot each when they come back" {
         }
         let next: Vec<Taken> = [taken_of(queue, "1", true), taken_of(queue, "2", false), taken_of(queue, "3", true), taken_of(queue, "4", true)]
         let again: Vec<Ending> = [ending_of(queue, "5", false)]
-        come_back(worker, mut next, mut again)
+        come_back(worker, mut next, mut again, .Pooled)
         // The slot that brought them starts one itself.
         assert worker.desk.with({ mut desk => desk.called == 2 && desk.idle == 3 && desk.trips == 0 })
         assert worker.desk.with({ mut desk => desk.taken.len() == 4 && desk.ended.len() == 1 })
@@ -246,5 +246,222 @@ test "jobs taken by a request that failed start once Redis answers again" {
         assert events.len() == 1 && events[0] is .Completed { .. }
         assert read_job(queue, "1")?.return_value.as_u64() == .Some(7)
         assert worker.doubts.with({ mut doubts => doubts.is_empty() })
+    }
+}
+
+/// What the step sends on a line, or `.None` if it is another.
+priv fn sent_count(step: Step) -> Option<u64> {
+    match step { .Send(flight) => .Some(flight.endings.len()), _ => .None }
+}
+
+/// Takes the step that sends, and puts down what it sent as on its way.
+priv fn send_step(worker: Worker) -> Option<u64> {
+    let sent: Vec<Flight> = []
+    match next_step(worker, .Straight) {
+        .Send(flight) => sent.push(flight),
+        _ => return .None,
+    }
+    let count = sent[0].endings.len()
+    worker.desk.with { mut desk =>
+        desk.is_sending = false
+        while sent.try_pop() is .Some(flight) { desk.flights.push_back(flight) }
+    }
+    .Some(count)
+}
+
+/// The jobs whose replies the step reads, or `.None` if it is another.
+priv fn received_ids(step: Step) -> Option<Vec<str>> {
+    match step { .Receive(flight) => .Some([ending.job.id.clone() for ending in flight.endings]), _ => .None }
+}
+
+test "on a line, one slot sends what ends jobs and reads the replies later" {
+    provide { std.sys.Host, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue)?
+        defer worker.close()
+        worker.desk.with { mut desk => desk.line = .Some(Line { serial: 0 }) }
+        hand_in(worker, ending_of(queue, "1", false))
+        hand_in(worker, ending_of(queue, "2", false))
+        // While one slot sends, the others leave what comes to it.
+        assert sent_count(next_step(worker, .Straight)) == .Some(2)
+        hand_in(worker, ending_of(queue, "3", false))
+        assert next_step(worker, .Straight) is .Sleep
+        worker.desk.with { mut desk =>
+            desk.is_sending = false
+            desk.idle = 0
+            desk.flights.push_back(Flight { line: Line { serial: 0 }, endings: [ending_of(queue, "1", false), ending_of(queue, "2", false)] })
+        }
+        // Two round trips are under way before the first replies are read.
+        assert send_step(worker) == .Some(1)
+        hand_in(worker, ending_of(queue, "4", false))
+        assert worker.desk.with({ mut desk => desk.trips == 2 && desk.flights.len() == 2 })
+        assert received_ids(next_step(worker, .Straight)) == .Some(["1", "2"])
+        // One slot reads at a time, as the replies come in order.
+        assert next_step(worker, .Straight) is .Sleep
+        let nothing: Vec<Taken> = []
+        let none: Vec<Ending> = []
+        come_back(worker, mut nothing, mut none, .Receiving)
+        // Sending comes before reading, so that Redis has work meanwhile.
+        assert send_step(worker) == .Some(1)
+        assert received_ids(next_step(worker, .Straight)) == .Some(["3"])
+    }
+}
+
+test "on a line, a slot sends half of a batch and goes on with the rest" {
+    provide { std.sys.Host, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue)?
+        defer worker.close()
+        worker.desk.with { mut desk => desk.line = .Some(Line { serial: 0 }) }
+        put_taken(worker, queue, 4, false)
+        assert is_start(next_step(worker, .Straight))
+        hand_in(worker, ending_of(queue, "0", false))
+        assert is_start(next_step(worker, .Straight))
+        hand_in(worker, ending_of(queue, "1", false))
+        assert send_step(worker) == .Some(2)
+        assert is_start(next_step(worker, .Straight))
+        assert is_start(next_step(worker, .Straight))
+        // Nobody was called for any of it.
+        assert worker.desk.with({ mut desk => desk.called == 0 && desk.trips == 1 })
+    }
+}
+
+test "on a line, another slot looks now and then that the one at work gets on" {
+    provide { std.sys.Host, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue)?
+        defer worker.close()
+        worker.desk.with { mut desk =>
+            desk.line = .Some(Line { serial: 0 })
+            desk.idle = 2
+        }
+        put_taken(worker, queue, 3, false)
+        assert is_start(next_step(worker, .Straight))
+        assert worker.desk.with({ mut desk => desk.called == 1 && desk.is_watched })
+        // The slot that was called only looks, and no second one is called.
+        let seen = match next_step(worker, .Called) { .Watch(seen) => seen, _ => 999 }
+        assert seen == 1
+        assert is_start(next_step(worker, .Straight))
+        assert worker.desk.with({ mut desk => desk.called == 0 && desk.idle == 1 })
+        // The other one got on, so there is nothing to do but to look again.
+        let later = match next_step(worker, .Watching(seen)) { .Watch(seen) => seen, _ => 999 }
+        assert later == 2
+        // Now it is stuck in a job: the one that looks takes what is left.
+        assert is_start(next_step(worker, .Watching(later)))
+        assert worker.desk.with({ mut desk => !desk.is_watched })
+
+        // A job that is known to take long does not wait to be found out.
+        put_taken(worker, queue, 2, true)
+        assert is_start(next_step(worker, .Straight))
+        assert worker.desk.with({ mut desk => desk.called == 1 && !desk.is_watched })
+    }
+}
+
+/// Ends the connections to Redis that are called `name`, and returns how many.
+priv fn cut_named(queue: Queue, name: str) -> u64 needs { Redis } {
+    let listing = match try Redis.run(queue.connection, queue.keys.key("active"), command("CLIENT LIST")) {
+        .Ok(reply) => reply_text(reply) ?? "",
+        .Err(_) => "",
+    }
+    let cut: u64 = 0
+    for client in listing.split("\n") {
+        if !client.contains(" name=$name ") { continue }
+        let id = client.split(" ")[0].replace("id=", "")
+        if (try Redis.run(queue.connection, queue.keys.key("active"), command("CLIENT KILL ID $id"))).is_ok() { cut += 1 }
+    }
+    cut
+}
+
+priv fn line_of(worker: Worker) -> Option<Line> { worker.desk.with({ mut desk => desk.line }) }
+
+test "a worker whose connections are cut ends every job, and processes each once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let name = "cut-${queue.name}"
+        let worker = Worker.open(queue.name, WorkerOptions {
+            connection: ConnectionOptions { client_name: name.clone(), ..test_connection() }
+            prefix: TEST_PREFIX
+            concurrency: 10
+            error_delay_ms: 50
+        })?
+        defer worker.close()
+        let count: u64 = 4000
+        let _ = queue.add_bulk([BulkJob { name: "n", data: json(i) } for i in 0..count])?
+        let seen = std.sync.Mutex.new<Vec<u64>>([])
+        let done = std.sync.Atomic.new(0u64)
+        let cuts = std.sync.Atomic.new(0u64)
+        scope {
+            let cutting: std.tasks.Task<(), std.tasks.NoError> = fork {
+                for round in 1..=4u64 {
+                    while done.load(.SeqCst) < round * 700 && done.load(.SeqCst) < count { let _ = pause(1) }
+                    // A line comes back soon after it was lost.
+                    let waited: u64 = 0
+                    while line_of(worker) is .None && waited < 400 && done.load(.SeqCst) < count {
+                        let _ = pause(5)
+                        waited += 5
+                    }
+                    if round % 2 == 1 {
+                        // What was sent gets through, but its replies do not.
+                        if line_of(worker) is .Some(line) {
+                            Redis.line_close(line)
+                            let _ = cuts.fetch_add(1, .SeqCst)
+                        }
+                    } else {
+                        let _ = cuts.fetch_add(cut_named(queue, name), .SeqCst)
+                    }
+                }
+            }
+            let events = run_until(worker, count) { mut job, _ =>
+                seen.with { mut seen => seen.push(job.data.as_u64() ?? 999_999) }
+                let _ = done.fetch_add(1, .SeqCst)
+                .Ok(job.data.clone())
+            }
+            cutting.join_ok()
+            assert events.count({ event => event is .Completed { .. } }) == count
+        }
+        let numbers = std.sync.Mutex.into_inner(move seen)
+        numbers.sort()
+        assert numbers == [i for i in 0..count]
+        assert queue.counts()? == JobCounts { completed: count }
+        // Over TLS there is no line to cut, but the other connections are.
+        assert cuts.load(.SeqCst) > 0
+    }
+}
+
+test "a command that Redis turns away on a line goes again on the pool" {
+    provide { std.sys.Host, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue)?
+        defer worker.close()
+        let _ = queue.add_bulk([BulkJob { name: "n", data: json(i) } for i in 0..4u64])?
+        let claim = new_claim(worker)
+        let .Job(first) = take_job(worker.connection, worker.keys, claim)? else { fail Error.Failed("no first job") }
+        let line = Line { serial: 0 }
+        worker.desk.with { mut desk => desk.line = .Some(line) }
+
+        // The script is not known there: the pool loads it. The line stays.
+        let unknown = flight_results(worker, line, [ending_for(first, 0)], [.Err(redis.ServerError.parse("NOSCRIPT No matching script."))])
+        let .Ok(.Job(second)) = unknown[0] else { fail Error.Failed("no second job") }
+        assert read_job(queue, first.id)?.finished_on_ms is .Some(_) && line_of(worker) == .Some(line)
+
+        // Another node serves the queue now: the pool follows, and the jobs
+        // whose replies are still to come there are ended again as well.
+        worker.desk.with { mut desk =>
+            desk.trips = 2
+            desk.flights.push_back(Flight { line, endings: [ending_of(queue, "9", false)] })
+            desk.flights.push_back(Flight { line: Line { serial: 1 }, endings: [ending_of(queue, "8", false)] })
+        }
+        let moved = flight_results(worker, line, [ending_for(second, 0)], [.Err(redis.ServerError.parse("MOVED 866 127.0.0.1:1"))])
+        assert moved[0] is .Ok(.Job(_))
+        assert line_of(worker) is .None && read_job(queue, second.id)?.finished_on_ms is .Some(_)
+        assert worker.desk.with({ mut desk => desk.trips == 1 && desk.flights.len() == 1 && desk.ended.len() == 1 && desk.ended[0].tries == 1 })
+        // A reply that says what became of the job is taken as it is.
+        let plain = flight_results(worker, line, [ending_for(second, 0)], [.Err(redis.ServerError.parse("ERR some other failure"))])
+        assert plain[0] is .Err(.Redis(.Server(_)))
     }
 }
