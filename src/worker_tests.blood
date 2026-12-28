@@ -595,3 +595,119 @@ test "jobs that take too long are cut short" {
         assert events.any({ event => event is .Completed { id: "5", .. } })
     }
 }
+
+priv fn will_retry(event: WorkerEvent) -> Option<bool> {
+    match event {
+        .Failed { will_retry, .. } => .Some(will_retry),
+        _ => .None,
+    }
+}
+
+/// Waits for an attempt to fail, and tells whether another follows.
+priv fn next_failure(worker: Worker) -> Option<bool> {
+    while true {
+        match worker.next_event() {
+            .Some(event) => if will_retry(event) is .Some(again) { return .Some(again) },
+            .None => break,
+        }
+    }
+    .None
+}
+
+test "a job that keeps stalling fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let _ = queue.add("a", 0u64, attempts: 5)?
+        // A paused worker still looks after the jobs of dead ones.
+        let checker = test_worker(queue, stalled_interval_ms: 60)?
+        defer checker.close()
+        checker.pause()
+        let ran = std.sync.Atomic.new(false)
+        scope {
+            let run: std.tasks.Task<(), Error> = fork {
+                checker.run() { mut _job, _ =>
+                    ran.store(true, .SeqCst)
+                    .Ok(.Null)
+                }?
+            }
+            assert (try abandon_job(queue)).is_ok()
+            while !(checker.next_event() is .Some(.Stalled { .. })) {}
+            assert (try queue.counts()) is .Ok(JobCounts { waiting: 1, .. })
+            assert (try abandon_job(queue)).is_ok()
+            while !(checker.next_event() is .Some(.Stalled { .. })) {}
+            // Whoever takes it next fails it instead of running it.
+            checker.resume()
+            assert next_failure(checker) == .Some(false)
+            checker.stop()
+            assert run.join().is_ok()
+        }
+        let job = read_job(queue, "1")?
+        assert !ran.load(.SeqCst) && queue.counts()? == JobCounts { failed: 1 }
+        assert job.failed_reason == "job stalled more than allowable limit" && job.stalled_count == 2
+    }
+}
+
+test "a job that started too often fails without running" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let _ = queue.add("a", 0u64, attempts: 5)?
+        abandon_job(queue)?
+        let worker = test_worker(queue, stalled_interval_ms: 60, max_started_attempts: 1)?
+        defer worker.close()
+        let ran = std.sync.Atomic.new(false)
+        let events = run_until(worker, 1) { mut _job, _ =>
+            ran.store(true, .SeqCst)
+            .Ok(.Null)
+        }
+        assert !ran.load(.SeqCst)
+        assert events.len() == 2 && events[0] is .Stalled { .. } && will_retry(events[1]) == .Some(false)
+        assert read_job(queue, "1")?.failed_reason == "job started more than allowable limit"
+        assert queue.counts()? == JobCounts { failed: 1 }
+    }
+}
+
+test "the limit on starts also ends the retries" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let _ = queue.add("a", 0u64, attempts: 5)?
+        let worker = test_worker(queue, max_started_attempts: 2)?
+        defer worker.close()
+        let events = run_until(worker, 2) { mut _job, _ => .Err(.Failed("no")) }
+        assert events.len() == 2 && will_retry(events[0]) == .Some(true) && will_retry(events[1]) == .Some(false)
+        assert read_job(queue, "1")?.attempts_made == 2 && queue.counts()? == JobCounts { failed: 1 }
+    }
+}
+
+test "without renewal a lock runs out, and without the check nobody takes the job back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let _ = queue.add("a", 0u64)?
+        let worker = test_worker(queue, lock_ms: 100, skip_lock_renewal: true, skip_stalled_check: true, stalled_interval_ms: 40)?
+        defer worker.close()
+        let runs = std.sync.Atomic.new(0u64)
+        scope {
+            let run: std.tasks.Task<(), Error> = fork {
+                worker.run() { mut _job, _ =>
+                    let _ = runs.fetch_add(1, .SeqCst)
+                    let _ = try std.tasks.sleep(std.time.millis(300))
+                    .Ok(.Null)
+                }?
+            }
+            let lost = false
+            while !lost {
+                lost = match worker.next_event() {
+                    .Some(.Error(e)) => e is .JobLockMissing(_),
+                    .Some(_) => false,
+                    .None => true,
+                }
+            }
+            worker.stop()
+            assert run.join().is_ok()
+        }
+        assert runs.load(.SeqCst) == 1 && queue.counts()? == JobCounts { active: 1 }
+    }
+}

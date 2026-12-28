@@ -269,3 +269,49 @@ test "obliterating leaves nothing behind" {
         assert (try queue.counts()) is .Err(.ConnectionClosed)
     }
 }
+
+test "finished jobs can be queued again all at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue)?
+        defer worker.close()
+        let _ = queue.add_bulk([BulkJob { name: "n", data: json(i) } for i in 0..4u64])?
+        let events = run_until(worker, 4) { mut job, _ =>
+            if job.data.as_u64() == .Some(0) { .Ok(.Null) } else { .Err(.Failed("no")) }
+        }
+        assert events.len() == 4 && queue.counts()? == JobCounts { completed: 1, failed: 3 }
+        assert (try queue.retry_jobs(.Delayed)) is .Err(.InvalidConfig(_))
+        // None of them had failed by then.
+        queue.retry_jobs(.Failed, before_ms: 1)?
+        assert queue.counts()?.failed == 3
+        queue.retry_jobs()?
+        assert queue.counts()? == JobCounts { waiting: 3, completed: 1 }
+        assert queue.job_state("2")? is .Waiting && read_job(queue, "2")?.finished_on_ms is .None
+        queue.retry_jobs(.Completed)?
+        assert queue.counts()? == JobCounts { waiting: 4 }
+    }
+}
+
+test "a job is removed with its children, unless one is being processed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let single = queue.add("s", 0u64)?
+        assert queue.remove(single.id)? && queue.job(single.id)? is .None
+        assert queue.remove("none")?
+
+        let flows = test_flows()?
+        defer flows.close()
+        let flow = flows.add(with_child(queue, leaf(queue, "c")))?
+        let worker = test_worker(queue)?
+        defer worker.close()
+        let .Some(child) = worker.try_next_job()? else { fail Error.JobNotFound("child") }
+        assert !queue.remove(child.id)? && !queue.remove(flow.job.id)?
+        assert queue.counts()? == JobCounts { active: 1, waiting_children: 1 }
+        let _ = child.move_to_wait()?
+        assert queue.remove(flow.job.id)?
+        assert queue.job(flow.job.id)? is .None && queue.job(child.id)? is .None
+        assert queue.counts()? == JobCounts {}
+    }
+}
