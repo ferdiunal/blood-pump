@@ -8,7 +8,14 @@ priv struct NewJob {
     priv data: str
     /// With the queue's defaults applied.
     priv options: JobOptions
+    /// From [[JobOptions.parent]], or from the flow it belongs to.
+    priv parent: Option<ParentKey> = .None
     priv timestamp_ms: u64
+}
+
+priv fn parent_of(prefix: str, options: JobOptions) -> Option<ParentKey> fails { Error } {
+    if options.parent.id.is_empty() { return .None }
+    .Some(ParentKey { queue_key: parent_queue_key(prefix, options.parent.queue)?, id: options.parent.id.clone() })
 }
 
 /// Which script a job is added with.
@@ -49,7 +56,7 @@ priv fn add_keys(keys: Keys, kind: AddKind) -> Vec<str> {
 ///
 /// `defer_parent` keeps the parent from being released by this child, because
 /// more of its children are about to be added.
-priv fn pack_new_job(keys: Keys, job: NewJob, defer_parent: bool) -> redis.Arg fails { Error } {
+priv fn pack_new_job(keys: Keys, job: NewJob, defer_parent: bool) -> redis.Arg {
     let options = job.options
     let w = msgpack.Writer.new()
     w.write_array_len(if defer_parent { 10 } else { 9 })
@@ -57,25 +64,23 @@ priv fn pack_new_job(keys: Keys, job: NewJob, defer_parent: bool) -> redis.Arg f
     pack_str(mut w, options.job_id)
     pack_str(mut w, job.name)
     w.write_uint64(job.timestamp_ms)
-    if options.parent.id.is_empty() {
-        w.write_nil()
-        w.write_nil()
-        w.write_nil()
-    } else {
-        let queue_key = parent_queue_key(keys.prefix, options.parent.queue)?
-        let parent_key = "$queue_key:${options.parent.id}"
-        pack_str(mut w, parent_key)
-        pack_str(mut w, "$parent_key:dependencies")
+    if job.parent is .Some(parent) {
+        pack_str(mut w, parent.key())
+        pack_str(mut w, "${parent.key()}:dependencies")
         let policy = child_failure_key(options.on_failure)
         w.write_map_len(if policy.is_empty() { 2 } else { 3 })
         pack_str(mut w, "id")
-        pack_str(mut w, options.parent.id)
+        pack_str(mut w, parent.id)
         pack_str(mut w, "queueKey")
-        pack_str(mut w, queue_key)
+        pack_str(mut w, parent.queue_key)
         if !policy.is_empty() {
             pack_str(mut w, policy)
             w.write_bool(true)
         }
+    } else {
+        w.write_nil()
+        w.write_nil()
+        w.write_nil()
     }
     pack_optional(mut w, options.repeat_job_key)
     let deduplication = options.deduplication.id
@@ -86,8 +91,8 @@ priv fn pack_new_job(keys: Keys, job: NewJob, defer_parent: bool) -> redis.Arg f
 
 priv fn deduplication_key(keys: Keys, id: str) -> str { keys.key("de:$id") }
 
-priv fn add_args(keys: Keys, job: NewJob, defer_parent: bool = false) -> Vec<redis.Arg> fails { Error } {
-    [pack_new_job(keys, job, defer_parent)?, text_arg(job.data), packed_options(job.options)]
+priv fn add_args(keys: Keys, job: NewJob, defer_parent: bool = false) -> Vec<redis.Arg> {
+    [pack_new_job(keys, job, defer_parent), text_arg(job.data), packed_options(job.options)]
 }
 
 /// The id a script gave the job, or its error.
@@ -101,14 +106,6 @@ priv fn added_id(reply: redis.Value) -> str fails { Error } {
 /// What a freshly added job looks like, without reading it back.
 priv fn added_job(connection: Connection, keys: Keys, id: str, job: NewJob) -> Job {
     let options = job.options
-    let parent: Option<ParentKey> = if options.parent.id.is_empty() {
-        .None
-    } else {
-        .Some(ParentKey {
-            queue_key: (try parent_queue_key(keys.prefix, options.parent.queue)).ok() ?? ""
-            id: options.parent.id.clone()
-        })
-    }
     Job {
         id: id.clone()
         name: job.name.clone()
@@ -116,8 +113,8 @@ priv fn added_job(connection: Connection, keys: Keys, id: str, job: NewJob) -> J
         options: options.clone()
         timestamp_ms: job.timestamp_ms
         delay_ms: options.delay_ms
-        parent_key: match parent { .Some(p) => "${p.queue_key}:${p.id}", .None => "" }
-        parent
+        parent: job.parent.clone()
+        parent_key: match job.parent { .Some(parent) => parent.key(), .None => "" }
         repeat_job_key: options.repeat_job_key.clone()
         deduplication_id: options.deduplication.id.clone()
         connection

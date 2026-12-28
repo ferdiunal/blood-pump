@@ -64,7 +64,7 @@ pub fn Queue.close(queue: Queue) needs { Redis } { Redis.close(queue.connection)
 pub fn Queue.add<T: std.Json>(queue: Queue, name: str, data: T, options: JobOptions = JobOptions {}) -> Job needs { Redis, std.sys.Clock } fails { Error } {
     let job = new_job(queue, name, std.json.encode(data), options)?
     let kind = add_kind(job.options)
-    let reply = run_script(queue.connection, add_script(kind), add_keys(queue.keys, kind), add_args(queue.keys, job)?)?
+    let reply = run_script(queue.connection, add_script(kind), add_keys(queue.keys, kind), add_args(queue.keys, job))?
     added_job(queue.connection, queue.keys, added_id(reply)?, job)
 }
 
@@ -74,6 +74,7 @@ priv fn new_job(queue: Queue, name: str, data: str, options: JobOptions) -> NewJ
     NewJob {
         name: name.clone()
         data: data.clone()
+        parent: parent_of(queue.keys.prefix, merged)?
         timestamp_ms: number_or(merged.timestamp_ms, now_ms())
         options: merged
     }
@@ -88,7 +89,7 @@ pub fn Queue.add_bulk(queue: Queue, jobs: [BulkJob]) -> Vec<Job> needs { Redis, 
     for job in jobs {
         let new = new_job(queue, job.name, job.data.encode(), job.options)?
         let script = add_script(add_kind(new.options))
-        commands.push(script_command(script, add_keys(queue.keys, add_kind(new.options)), add_args(queue.keys, new)?))
+        commands.push(script_command(script, add_keys(queue.keys, add_kind(new.options)), add_args(queue.keys, new)))
         if !scripts.any({ known => known.sha == script.sha }) { scripts.push(script) }
         added.push(new)
     }

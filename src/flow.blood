@@ -1,0 +1,201 @@
+namespace bullmq
+
+/// A job with the jobs that must finish before it runs.
+pub struct FlowJob {
+    pub name: str
+    /// The queue it goes to; children often go to others.
+    pub queue: str
+    /// Made with [[json]].
+    pub data: std.json.Value = .Null
+    pub options: JobOptions = JobOptions {}
+    /// Defaults to the producer's.
+    pub prefix: str = ""
+    pub children: Vec<FlowJob> = []
+}
+
+/// A job of a flow along with its children.
+pub struct FlowNode {
+    pub job: Job
+    pub children: Vec<FlowNode> = []
+}
+
+pub struct FlowProducerOptions {
+    pub connection: ConnectionOptions = ConnectionOptions {}
+    pub prefix: str = "bull"
+    /// Defaults for the jobs of each queue, by its name.
+    pub defaults: Map<str, JobOptions> = Map.new()
+}
+
+/// Adds trees of jobs, across queues, where parents wait for their children.
+///
+/// What the children returned is available to the parent from
+/// [[Job.children_values]]. [[JobOptions.on_failure]] of a child decides what
+/// its failure means for the parent.
+pub struct FlowProducer {
+    pub prefix: str
+    pub connection: Connection
+    priv defaults: Map<str, JobOptions>
+}
+
+pub struct GetFlowOptions {
+    /// Defaults to the producer's.
+    pub prefix: str = ""
+    /// How many generations below the root to read.
+    pub depth: u64 = 10
+    /// Most children to read for each job.
+    pub max_children: u64 = 20
+}
+
+/// The commands that add one or more trees.
+priv struct FlowPlan {
+    priv commands: Vec<Vec<redis.Arg>> = []
+    priv scripts: Vec<Script> = []
+    /// Every job that has children in this plan, once.
+    priv parents: Vec<ParentKey> = []
+}
+
+pub fn FlowProducer.open(options: FlowProducerOptions = FlowProducerOptions {}) -> FlowProducer needs { Redis } fails { Error } {
+    check_prefix(options.prefix)?
+    FlowProducer { prefix: options.prefix.clone(), defaults: options.defaults.clone(), connection: Redis.open(options.connection)? }
+}
+
+pub fn FlowProducer.close(flows: FlowProducer) needs { Redis } { Redis.close(flows.connection) }
+
+/// Adds a flow in one transaction.
+///
+/// If the root turns out to exist already, the returned node has the id of the
+/// existing job.
+pub fn FlowProducer.add(flows: FlowProducer, flow: FlowJob) -> FlowNode needs { Redis, std.sys.Clock, std.sys.Random } fails { Error } {
+    let nodes = flows.add_bulk([flow.clone()])?
+    nodes.try_pop() ?? fail .JobNotFound(flow.name.clone())
+}
+
+/// Adds several flows in one transaction.
+pub fn FlowProducer.add_bulk(flows: FlowProducer, trees: [FlowJob]) -> Vec<FlowNode> needs { Redis, std.sys.Clock, std.sys.Random } fails { Error } {
+    if trees.is_empty() { return [] }
+    let plan = FlowPlan {}
+    let nodes: Vec<FlowNode> = []
+    for tree in trees {
+        let prefix = flows.prefix_of(tree)
+        let parent = parent_of(prefix, tree.options)?
+        if parent is .Some(outside) { plan.add_parent(outside) }
+        nodes.push(plan_job(flows, mut plan, tree, parent)?)
+    }
+    let now = now_ms()
+    // Only now may parents whose children are all done already start. Any
+    // earlier, a later tree could still add to them.
+    for parent in plan.parents {
+        plan.add(SCRIPT_RELEASE_PARENT_IF_NO_PENDING_DEPENDENCIES, [parent.key(), "${parent.key()}:dependencies"], [
+            text_arg(parent.queue_key),
+            text_arg(parent.id),
+            .Uint(now),
+        ])
+    }
+    let key = nodes[0].job.key()
+    load_scripts(flows.connection, key, plan.scripts)?
+    let replies = Redis.run_all(flows.connection, key, plan.commands, true)?
+    let at: u64 = 0
+    for i in 0..nodes.len() {
+        nodes[i].job.id = added_root(nodes[i].job, slot_reply(replies[at])?)?
+        at += 1
+        check_children(nodes[i].children, replies, mut at)?
+    }
+    nodes
+}
+
+priv fn FlowProducer.prefix_of(flows: FlowProducer, flow: FlowJob) -> str {
+    if flow.prefix.is_empty() { flows.prefix.clone() } else { flow.prefix.clone() }
+}
+
+priv fn FlowPlan.add(mut plan: FlowPlan, script: Script, keys: [str], move args: Vec<redis.Arg>) {
+    plan.commands.push(script_command(script, keys, move args))
+    if !plan.scripts.any({ known => known.sha == script.sha }) { plan.scripts.push(script.clone()) }
+}
+
+priv fn FlowPlan.add_parent(mut plan: FlowPlan, parent: ParentKey) {
+    if !plan.parents.any({ known => known.key() == parent.key() }) { plan.parents.push(parent.clone()) }
+}
+
+/// Plans a job and, after it, its children.
+priv fn plan_job(flows: FlowProducer, mut plan: FlowPlan, flow: FlowJob, parent: Option<ParentKey>) -> FlowNode needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let prefix = flows.prefix_of(flow)
+    check_queue_name(flow.queue)?
+    check_prefix(prefix)?
+    let options = match flows.defaults.lookup_str(flow.queue) {
+        .Some(defaults) => with_defaults(flow.options, defaults),
+        .None => flow.options.clone(),
+    }
+    let data = flow.data.encode()
+    check_job(flow.name, data, options)?
+    if parent is .Some(p) {
+        if options.deduplication.keep_last_if_active {
+            fail .InvalidConfig("keep_last_if_active is not supported for jobs with a parent")
+        }
+        options.parent = Parent { queue: p.queue_key.clone(), id: p.id.clone() }
+    }
+    if options.job_id.is_empty() {
+        options.job_id = try { std.Uuid.v4()?.text() } catch { e => fail .InvalidConfig("no randomness: $e") }
+    }
+    let id = options.job_id.clone()
+    let keys = Keys { prefix, name: flow.queue.clone() }
+    let has_children = !flow.children.is_empty()
+    let kind: AddKind = if has_children { .Parent } else { add_kind(options) }
+    let job = NewJob {
+        name: flow.name.clone()
+        data
+        parent: parent.clone()
+        timestamp_ms: number_or(options.timestamp_ms, now_ms())
+        options
+    }
+    plan.add(add_script(kind), add_keys(keys, kind), add_args(keys, job, parent is .Some(_)))
+    let node = FlowNode { job: added_job(flows.connection, keys, id, job) }
+    if has_children {
+        let own = ParentKey { queue_key: keys.base(), id }
+        plan.add_parent(own)
+        for child in flow.children { node.children.push(plan_job(flows, mut plan, child, .Some(own.clone()))?) }
+    }
+    node
+}
+
+priv fn added_root(job: Job, reply: redis.Value) -> str fails { Error } {
+    if reply == .Int(-5) { fail .Script { code: -5, message: "Missing key for parent job ${job.parent_key}" } }
+    added_id(reply)?
+}
+
+/// Reads the replies to a job's children, in the order they were planned.
+priv fn check_children(children: [FlowNode], replies: [Result<redis.Value, redis.ServerError>], mut at: u64) fails { Error } {
+    for child in children {
+        let reply = slot_reply(replies[at])?
+        at += 1
+        // Children of a job that existed already have no parent to go to.
+        if reply != .Int(-5) { let _ = added_id(reply)? }
+        check_children(child.children, replies, mut at)?
+    }
+}
+
+/// Reads a job and its descendants. Children that have been removed are left
+/// out.
+pub fn FlowProducer.get(flows: FlowProducer, queue: str, id: str, options: GetFlowOptions = GetFlowOptions {}) -> FlowNode needs { Redis } fails { Error } {
+    let prefix = if options.prefix.is_empty() { flows.prefix.clone() } else { options.prefix.clone() }
+    check_queue_name(queue)?
+    check_prefix(prefix)?
+    let job = fetch_job(flows.connection, Keys { prefix, name: queue.clone() }, id)? ?? fail .JobNotFound(id.clone())
+    with_children(job, options.depth, options.max_children)?
+}
+
+priv fn with_children(move job: Job, depth: u64, most: u64) -> FlowNode needs { Redis } fails { Error } {
+    let children: Vec<FlowNode> = []
+    if depth > 0 {
+        for kind in ["dependencies", "processed", "failed"] {
+            if children.len() >= most { break }
+            let left = (most - children.len()).to_i64()
+            let page = paginate_children(job.connection, "${job.key()}:$kind", Range { last: left - 1 })?
+            for child in page.children {
+                if children.len() >= most { break }
+                let exists = !child.job.name.is_empty() || child.job.timestamp_ms > 0
+                if exists { children.push(with_children(child.job.clone(), depth - 1, most)?) }
+            }
+        }
+    }
+    FlowNode { job, children }
+}

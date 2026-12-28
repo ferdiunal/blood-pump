@@ -1,0 +1,189 @@
+namespace bullmq
+
+priv fn test_flows(options: FlowProducerOptions = FlowProducerOptions {}) -> FlowProducer needs { std.sys.Env, Redis } fails { Error } {
+    FlowProducer.open(FlowProducerOptions { connection: test_connection(), ..options.clone() })?
+}
+
+priv fn failure_of(flows: FlowProducer, flow: FlowJob) -> str needs { Redis, std.sys.Clock, std.sys.Random } {
+    match try flows.add(flow) { .Ok(_) => "none", .Err(e) => "$e" }
+}
+
+priv fn leaf(queue: Queue, name: str) -> FlowJob { FlowJob { name: name.clone(), queue: queue.name.clone() } }
+
+priv fn with_child(queue: Queue, move child: FlowJob) -> FlowJob { FlowJob { name: "p", queue: queue.name.clone(), children: [child] } }
+
+test "a parent runs after its children and sees what they returned" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let parents = test_queue()?
+        defer destroy(parents)
+        let children = test_queue()?
+        defer destroy(children)
+        let flows = test_flows()?
+        defer flows.close()
+        let flow = flows.add(FlowJob {
+            name: "sum"
+            queue: parents.name.clone()
+            children: [FlowJob { name: "part", queue: children.name.clone(), data: json(n) } for n in 1..4u64]
+        })?
+        assert flow.children.len() == 3 && flow.job.is_waiting_children()?
+        assert children.counts()? == JobCounts { waiting: 3 } && parents.counts()? == JobCounts { waiting_children: 1 }
+        let part = read_job(children, flow.children[0].job.id)?
+        assert part.parent_key == flow.job.key() && part.options.parent.id == flow.job.id
+
+        let child_worker = test_worker(children)?
+        defer child_worker.close()
+        assert run_until(child_worker, 3) { mut job, _ => .Ok(job.data.clone()) }.len() == 3
+        assert flow.job.is_waiting()?
+
+        let parent_worker = test_worker(parents)?
+        defer parent_worker.close()
+        let _ = run_until(parent_worker, 1) { mut job, _ =>
+            let values = try job.children_values()
+            let total: u64 = 0
+            if values is .Ok(found) {
+                for key in found.keys_view() { if found.get_view(key) is .Some(value) { total += value.as_u64() ?? 0 } }
+            }
+            .Ok(json(total))
+        }
+        assert read_job(parents, flow.job.id)?.return_value.as_u64() == .Some(6)
+    }
+}
+
+test "trees can be deep and are read back with limits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let flows = test_flows()?
+        defer flows.close()
+        let added = flows.add(FlowJob {
+            name: "root"
+            queue: queue.name.clone()
+            children: [
+                FlowJob { name: "middle", queue: queue.name.clone(), children: [leaf(queue, "a"), leaf(queue, "b"), leaf(queue, "c")] }
+                leaf(queue, "side")
+            ]
+        })?
+        let whole = flows.get(queue.name, added.job.id)?
+        assert whole.job.name == "root" && whole.children.len() == 2
+        let grandchildren: u64 = 0
+        for child in whole.children { grandchildren += child.children.len() }
+        assert grandchildren == 3
+        assert flows.get(queue.name, added.job.id, depth: 0)?.children.is_empty()
+        assert flows.get(queue.name, added.job.id, max_children: 1)?.children.len() == 1
+        assert (try flows.get(queue.name, "missing")) is .Err(.JobNotFound(_))
+        // Removing a pending child leaves the rest.
+        let _ = whole.children[0].job.remove()?
+        assert flows.get(queue.name, added.job.id)?.children.len() == 1
+    }
+}
+
+test "a failing child decides over its parent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let children = test_queue()?
+        defer destroy(children)
+        let flows = test_flows()?
+        defer flows.close()
+        let policies: Vec<(str, ChildFailure)> = [("block", .Block), ("fail", .FailParent), ("ignore", .IgnoreDependency), ("remove", .RemoveDependency)]
+        let _ = flows.add_bulk([FlowJob {
+            name: "parent"
+            queue: queue.name.clone()
+            options: JobOptions { job_id: policy.0.clone() }
+            children: [FlowJob { name: "child", queue: children.name.clone(), options: JobOptions { on_failure: policy.1 } }]
+        } for policy in policies])?
+        let child_worker = test_worker(children)?
+        defer child_worker.close()
+        let _ = run_until(child_worker, 4) { mut _job, _ => .Err(.Failed("broken")) }
+        assert queue.job_state("block")? is .WaitingChildren
+        assert queue.job_state("ignore")? is .Waiting && queue.job_state("remove")? is .Waiting
+        assert read_job(queue, "ignore")?.ignored_failures()?.len() == 1
+
+        let worker = test_worker(queue)?
+        defer worker.close()
+        let _ = run_until(worker, 3) { mut _job, _ => .Ok(.Null) }
+        assert queue.job_state("fail")? is .Failed && read_job(queue, "fail")?.failed_reason.contains("failed")
+        assert queue.job_state("ignore")? is .Completed
+    }
+}
+
+test "queue defaults apply to the jobs of a flow" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let defaults: Map<str, JobOptions> = Map.new()
+        defaults.insert(queue.name.clone(), JobOptions { attempts: 4 })
+        let flows = test_flows(defaults: defaults)?
+        defer flows.close()
+        let flow = flows.add(FlowJob {
+            name: "p"
+            queue: queue.name.clone()
+            children: [FlowJob { name: "c", queue: queue.name.clone(), options: JobOptions { attempts: 2 } }]
+        })?
+        assert read_job(queue, flow.job.id)?.options.attempts == 4
+        assert read_job(queue, flow.children[0].job.id)?.options.attempts == 2
+    }
+}
+
+test "a flow can hang below an existing job" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let flows = test_flows()?
+        defer flows.close()
+        let root = flows.add(FlowJob {
+            name: "root"
+            queue: queue.name.clone()
+            options: JobOptions { job_id: "root" }
+            children: [FlowJob { name: "first", queue: queue.name.clone() }]
+        })?
+        let _ = flows.add(FlowJob { name: "second", queue: queue.name.clone(), options: JobOptions { parent: Parent { queue: queue.name.clone(), id: "root" } } })?
+        assert root.job.dependency_counts()?.unprocessed == 2
+        assert failure_of(flows, FlowJob { name: "lost", queue: queue.name.clone(), options: JobOptions { parent: Parent { queue: queue.name.clone(), id: "gone" } } }).contains("Missing key for parent job")
+    }
+}
+
+test "a duplicate root reports the existing job" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let flows = test_flows()?
+        defer flows.close()
+        let flow = FlowJob { name: "a", queue: queue.name.clone(), options: JobOptions { deduplication: Deduplication { id: "one" } } }
+        assert flows.add(flow)?.job.id == flows.add(flow)?.job.id
+        assert queue.counts()? == JobCounts { waiting: 1 }
+    }
+}
+
+test "jobs can wait for children they add themselves" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue, concurrency: 2)?
+        defer worker.close()
+        let _ = queue.add("parent", 0u64, job_id: "parent")?
+        let events = run_until(worker, 2) { mut job, _ =>
+            if job.name == "child" { return .Ok(json(5u64)) }
+            if job.attempts_started > 1 { return .Ok(json("all done")) }
+            let added = try queue.add("child", 0u64, parent: Parent { queue: queue.name.clone(), id: job.id.clone() })
+            if added is .Err(e) { return .Err(e.clone()) }
+            let moved = (try job.move_to_waiting_children()).unwrap_or(false)
+            if moved { .Err(.WaitingChildren) } else { .Ok(json("nothing to wait for")) }
+        }
+        assert events.len() == 2 && read_job(queue, "parent")?.return_value == .Str("all done")
+    }
+}
+
+test "malformed flows are refused before anything is added" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let flows = test_flows()?
+        defer flows.close()
+        assert failure_of(flows, with_child(queue, FlowJob { name: "c", queue: "a:b" })) != "none"
+        assert failure_of(flows, with_child(queue, FlowJob { name: "c", queue: queue.name.clone(), options: JobOptions { job_id: "12" } })) != "none"
+        let latest = Deduplication { id: "d", keep_last_if_active: true }
+        assert failure_of(flows, with_child(queue, FlowJob { name: "c", queue: queue.name.clone(), options: JobOptions { deduplication: latest } })).contains("keep_last_if_active")
+        assert queue.counts()? == (JobCounts {})
+    }
+}

@@ -94,6 +94,9 @@ pub struct ParentKey {
     pub id: str
 }
 
+/// The parent's own key, `{prefix}:{queue}:{id}`.
+pub fn ParentKey.key(parent: ParentKey) -> str { "${parent.queue_key}:${parent.id}" }
+
 @derive(Copy, Eq, Show)
 pub struct JobCounts {
     pub waiting: u64 = 0
