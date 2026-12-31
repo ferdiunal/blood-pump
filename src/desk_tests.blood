@@ -294,7 +294,6 @@ test "on a line, one slot sends what ends jobs and reads the replies later" {
         }
         // Two round trips are under way before the first replies are read.
         assert send_step(worker) == .Some(1)
-        hand_in(worker, ending_of(queue, "4", false))
         assert worker.desk.with({ mut desk => desk.trips == 2 && desk.flights.len() == 2 })
         assert received_ids(next_step(worker, .Straight)) == .Some(["1", "2"])
         // One slot reads at a time, as the replies come in order.
@@ -303,34 +302,25 @@ test "on a line, one slot sends what ends jobs and reads the replies later" {
         let none: Vec<Ending> = []
         come_back(worker, mut nothing, mut none, .Receiving)
         // Sending comes before reading, so that Redis has work meanwhile.
+        hand_in(worker, ending_of(queue, "4", false))
         assert send_step(worker) == .Some(1)
         assert received_ids(next_step(worker, .Straight)) == .Some(["3"])
     }
 }
 
-test "on a line, flights of quick jobs even out" {
+test "on a line, processed jobs leave at once, however many are under way" {
     provide { std.sys.Host, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue)?
         defer worker.close()
         worker.desk.with { mut desk => desk.line = .Some(Line { serial: 0 }) }
-        let nothing: Vec<Taken> = []
-        let none: Vec<Ending> = []
-        hand_in(worker, ending_of(queue, "0", false))
-        assert send_step(worker) == .Some(1)
-        for id in ["1", "2", "3", "4", "5"] { hand_in(worker, ending_of(queue, id, false)) }
-        // One is under way, so three of the six go now.
-        assert send_step(worker) == .Some(3)
+        for i in 0..6u64 {
+            hand_in(worker, ending_of(queue, "$i", false))
+            assert send_step(worker) == .Some(1)
+        }
+        assert worker.desk.with({ mut desk => desk.trips == 6 && desk.flights.len() == 6 })
         assert received_ids(next_step(worker, .Straight)) == .Some(["0"])
-        come_back(worker, mut nothing, mut none, .Receiving)
-        hand_in(worker, ending_of(queue, "6", false))
-        assert send_step(worker) == .Some(3)
-        assert received_ids(next_step(worker, .Straight)) == .Some(["1", "2", "3"])
-        come_back(worker, mut nothing, mut none, .Receiving)
-        // Jobs that took long do not wait for the next flight.
-        for id in ["7", "8", "9", "10"] { hand_in(worker, ending_of(queue, id, true)) }
-        assert send_step(worker) == .Some(4)
     }
 }
 

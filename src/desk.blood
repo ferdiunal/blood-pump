@@ -17,8 +17,8 @@ namespace bullmq
 /// processes shorter ones in a row keeps up with what Redis can end.
 priv const SLOW_JOB_NS: u64 = 50_000
 
-/// How many round trips quick jobs share. With two, Redis has the jobs of one
-/// to work on while those of the other are processed.
+/// How many round trips quick jobs share without a line. With two, Redis has
+/// the jobs of one to work on while those of the other are processed.
 priv const SHARED_TRIPS: u64 = 2
 
 /// How long a slot leaves the others alone before it looks whether they get
@@ -153,11 +153,15 @@ priv fn call_slot(worker: Worker, mut desk: Desk) -> bool {
     true
 }
 
-/// Whether a round trip may start for the jobs that wait to be ended. Quick
-/// ones wait for one of the shared round trips to come back, unless they fill
-/// one.
+/// Whether a round trip may start for the jobs that wait to be ended.
+///
+/// On a line it may at any time: a slot asks once it has nothing else to do,
+/// and the farther away Redis is, the more has to be under way to keep it
+/// busy. On the pool, each takes a slot and a connection. There, quick jobs
+/// wait for one of the shared round trips to come back, unless they fill one.
 priv fn may_end(desk: Desk) -> bool {
-    !desk.ended.is_empty() && !desk.is_sending && (desk.trips < SHARED_TRIPS || desk.slow > 0 || desk.ended.len() >= MAX_TOGETHER)
+    if desk.ended.is_empty() || desk.is_sending { return false }
+    desk.line is .Some(_) || desk.trips < SHARED_TRIPS || desk.slow > 0 || desk.ended.len() >= MAX_TOGETHER
 }
 
 /// Whether a slot that holds all quick jobs should end those it has processed
@@ -229,27 +233,12 @@ priv fn look_after(worker: Worker, mut desk: Desk, is_slow: bool) {
     if desk.called == 0 && (is_slow || desk.trips == 0) { let _ = call_slot(worker, mut desk) }
 }
 
-/// How many jobs to end on the next round trip.
-///
-/// On a line, quick jobs go in two flights of about the same size. While Redis
-/// works on a small one, there would not be enough time to process the jobs
-/// of a large one. What stays behind goes with those of the other flight.
-priv fn trip_size(desk: Desk) -> u64 {
-    if desk.line is .None || desk.slow > 0 || desk.is_receiving || desk.flights.is_empty() { return MAX_TOGETHER }
-    let under_way: u64 = 0
-    for i in 0..desk.flights.len() {
-        if desk.flights.get(i) is .Some(flight) { under_way += flight.endings.len() }
-    }
-    std.num.min((desk.ended.len() + under_way + 1) / 2, MAX_TOGETHER)
-}
-
-/// Takes the jobs to end on a round trip, as many as [[trip_size]] says.
+/// Takes the jobs to end on a round trip, as many as fit in one.
 priv fn leave_with_ended(worker: Worker, mut desk: Desk) -> Step {
-    let most = trip_size(desk)
     let all = std.mem.take(mut desk.ended)
     let endings: Vec<Ending> = []
     for ending in move all {
-        if endings.len() < most {
+        if endings.len() < MAX_TOGETHER {
             if ending.was_slow { desk.slow = desk.slow.saturating_sub(1) }
             endings.push(ending)
         } else {
