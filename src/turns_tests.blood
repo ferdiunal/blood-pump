@@ -3,8 +3,9 @@ namespace bullmq
 /// Answers with its argument, or fails when that is `bad`.
 priv const ECHO: str = "if ARGV[1] == 'bad' then return redis.error_reply('ERR bad') end return ARGV[1]"
 
-/// Keeps the server busy for 100 ms, then answers with its argument.
-priv const SLOW_ECHO: str = "local function now() local t = redis.call('TIME') return t[1] * 1000 + t[2] / 1000 end local started = now() while now() - started < 100 do end return ARGV[1]"
+/// Keeps the server busy for 100 ms, then answers with its argument. `TIME`
+/// would not do: since Redis 7.2 it stands still while a script runs.
+priv const SLOW_ECHO: str = "local started = os.clock() while os.clock() - started < 0.1 do end return ARGV[1]"
 
 /// Loads a script and returns the call that passes `text` to it.
 priv fn call_of(pools: Pools, connection: Connection, key: str, source: str, text: str) -> Vec<redis.Arg> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
