@@ -210,7 +210,7 @@ The dashboard only looks: it cannot change jobs or queues. It has no login, so i
 Redis runs one command at a time, so a busy queue is as fast as Redis gets through its jobs. A worker here is built to keep Redis working and to stay out of its way:
 
 - **Quick jobs end many at a time.** A slot that has processed a job does not wait for Redis. It goes on with the next job, and when it runs out of jobs it ends all of them in one round trip, which also brings the next ones. Redis then reads five or more commands at once instead of one.
-- **One connection takes commands ahead of the replies.** The worker sends what ends a batch of jobs and reads the replies later, after it has processed the next batch and sent that too. So Redis always has work, and a single slot does all of it for quick jobs: no thread sleeps and wakes for each job. This connection is the worker's own, next to the pool. If it fails, the worker goes on with the pool and opens a new one after a second.
+- **One connection takes commands ahead of the replies.** The worker sends what ends a batch of jobs and reads the replies later, after it has processed the next batch and sent that too. It takes the replies as they come and does not wait for a whole batch. So Redis always has work, and a single slot does all of it for quick jobs: no thread sleeps and wakes for each job. This connection is the worker's own, next to the pool. If it fails, the worker goes on with the pool and opens a new one after a second.
 - **Jobs that take 50 microseconds or more get a slot each**, as `concurrency` promises. A job that turns out slow among quick ones holds the others up for a few milliseconds at most.
 - **A lost reply does not strand a job.** If the connection breaks while jobs are being ended, the worker ends them again. If Redis had ended them already and handed out the next jobs, the worker finds those by its lock token and processes them. Without that, they would stay active until their locks expire, and count as stalled. The same goes for a job that is to be retried, delayed or put back because of a rate limit.
 - **A cluster may move the queue while workers run.** Commands follow the keys to their new node. While a slot is half way, or its node is gone and no replica has taken over yet, they wait for up to `response_timeout_ms` and then report the error. Only a command that is under way when its connection breaks fails at once, since it may have got through. Workers keep trying to end the jobs they hold.
@@ -219,22 +219,22 @@ Redis runs one command at a time, so a busy queue is as fast as Redis gets throu
 
 How many jobs a second one worker gets through, next to BullMQ 6.9 on Node.js 22. The jobs do nothing, so this is what the queue itself costs, not what a real workload reaches: a job that takes 50 ms is done 4,000 times a second at a concurrency of 200, whatever the queue.
 
-| | blood-pump | BullMQ on Node.js |
-|---|---:|---:|
-| Processing, concurrency 1 | 9,900 | 6,600 |
-| Processing, concurrency 10 | 18,800 | 19,100 |
-| Processing, concurrency 50 | 19,900 | 20,600 |
-| Processing, concurrency 200 | 21,500 | 20,600 |
-| Processing, concurrency 1,000 | 20,100 | 20,700 |
-| Jobs of 10 ms, concurrency 200 | 14,500 | 13,000 |
-| Adding in bulk, 1,000 jobs a call | 49,800 | 33,700 |
+| | blood-pump | Node.js | blood-pump, Redis 1 ms away | Node.js, Redis 1 ms away |
+|---|---:|---:|---:|---:|
+| Processing, concurrency 1 | 19,000 | 12,700 | 850 | 650 |
+| Processing, concurrency 10 | 34,000 | 29,000 | 6,000 | 5,200 |
+| Processing, concurrency 50 | 35,100 | 31,500 | 30,600 | 26,200 |
+| Processing, concurrency 200 | 34,400 | 33,000 | 32,200 | 25,600 |
+| Processing, concurrency 1,000 | 31,400 | 31,200 | 31,100 | 13,500 |
+| Jobs of 10 ms, concurrency 200 | 18,500 | 16,300 | 16,600 | 12,800 |
+| Adding in bulk, 1,000 jobs a call | 61,000 | 43,000 | 57,500 | 40,400 |
 
-These are medians of 3 to 8 runs, taken in turns, on a cloud machine with 4 virtual cores (Intel Xeon, 2.1 GHz) that also ran Redis 7.0. Single runs differ by 10% and more there. Only the first and the last row show a clear difference, and the jobs of 10 ms a small one; the rest are ties.
+These are medians of 3 to 7 runs, taken in turns, on a cloud machine with 8 cores of its own (Intel Xeon, 16 threads) that also ran Redis 7.0 and nothing else. For the two columns on the right, a proxy held back every byte so that a `PING` took 1 ms. A difference of less than 5% says little.
 
-- **From a concurrency of 10 on, Redis is the limit for both.** It runs one script at a time, and BullMQ's scripts take it about 50 microseconds a job. No client gets more than about 20,000 jobs a second out of this Redis. With this library it is busy 95 to 99% of the time at a concurrency of 10, with Node.js 87%.
-- **The worker itself** needs about 15 microseconds of CPU time a job, Node.js about 45.
-- **Adding jobs one at a time** from 50 tasks at once is not in the example. It came to 45,100 a second, and to 48,200 with Node.js.
-- **Redis on another machine**, as it is in most setups, has not been measured with this version.
+- **From a concurrency of 10 on, a Redis next door is the limit.** It runs one script at a time, and BullMQ's scripts take it about 28 microseconds a job here. This library keeps it busy 96 to 100% of the time, Node.js 93 to 100%.
+- **The worker itself** needs about 9 microseconds of CPU time a job, Node.js about 29.
+- **Adding jobs one at a time** is not in the example. From one task, it came to 23,900 a second, and to 18,900 with Node.js; from 200 tasks at once to 68,400 and 64,900. In between, Node.js is ahead: 56,300 to 49,800 from 10 tasks, 63,700 to 58,000 from 50. With Redis 1 ms away it is the other way round there: 5,800 to 15,700, and 22,800 to 42,000.
+- **TLS and clusters** have been tested, but not measured against Node.js.
 
 To repeat it, with a Redis server on localhost or at `REDIS_URL`:
 
