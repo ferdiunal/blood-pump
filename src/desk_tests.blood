@@ -308,6 +308,66 @@ test "on a line, one slot sends what ends jobs and reads the replies later" {
     }
 }
 
+test "on a line, flights of quick jobs even out" {
+    provide { std.sys.Host, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue)?
+        defer worker.close()
+        worker.desk.with { mut desk => desk.line = .Some(Line { serial: 0 }) }
+        let nothing: Vec<Taken> = []
+        let none: Vec<Ending> = []
+        hand_in(worker, ending_of(queue, "0", false))
+        assert send_step(worker) == .Some(1)
+        for id in ["1", "2", "3", "4", "5"] { hand_in(worker, ending_of(queue, id, false)) }
+        // One is under way, so three of the six go now.
+        assert send_step(worker) == .Some(3)
+        assert received_ids(next_step(worker, .Straight)) == .Some(["0"])
+        come_back(worker, mut nothing, mut none, .Receiving)
+        hand_in(worker, ending_of(queue, "6", false))
+        assert send_step(worker) == .Some(3)
+        assert received_ids(next_step(worker, .Straight)) == .Some(["1", "2", "3"])
+        come_back(worker, mut nothing, mut none, .Receiving)
+        // Jobs that took long do not wait for the next flight.
+        for id in ["7", "8", "9", "10"] { hand_in(worker, ending_of(queue, id, true)) }
+        assert send_step(worker) == .Some(4)
+    }
+}
+
+test "jobs whose replies have not come yet join the flight behind them" {
+    provide { std.sys.Host, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let worker = test_worker(queue)?
+        defer worker.close()
+        let line = Line { serial: 0 }
+        worker.desk.with { mut desk => desk.line = .Some(line) }
+        for id in ["1", "2", "3"] { hand_in(worker, ending_of(queue, id, false)) }
+        assert send_step(worker) == .Some(3)
+        let nothing: Vec<Taken> = []
+        let none: Vec<Ending> = []
+
+        // With no other flight, the rest is one of its own.
+        let .Receive(alone) = next_step(worker, .Straight) else { fail Error.Failed("nothing to read") }
+        let endings = alone.endings
+        leave_rest(worker, line, mut endings, 1)
+        assert endings.map({ ending => ending.job.id.clone() }) == ["1"]
+        come_back(worker, mut nothing, mut none, .Receiving)
+        assert worker.desk.with({ mut desk => desk.trips == 1 && desk.flights.len() == 1 })
+
+        // Otherwise both are one round trip, so that the next may start.
+        hand_in(worker, ending_of(queue, "4", false))
+        assert send_step(worker) == .Some(1)
+        let .Receive(followed) = next_step(worker, .Straight) else { fail Error.Failed("nothing to read") }
+        let others = followed.endings
+        leave_rest(worker, line, mut others, 1)
+        assert others.map({ ending => ending.job.id.clone() }) == ["2"]
+        come_back(worker, mut nothing, mut none, .Receiving)
+        assert worker.desk.with({ mut desk => desk.trips == 1 && desk.flights.len() == 1 })
+        assert received_ids(next_step(worker, .Straight)) == .Some(["3", "4"])
+    }
+}
+
 test "on a line, a slot sends half of a batch and goes on with the rest" {
     provide { std.sys.Host, Redis.Live } {
         let queue = test_queue()?

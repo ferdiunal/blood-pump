@@ -752,8 +752,11 @@ priv fn renew_locks(worker: Worker, done: std.sync.WaitFlag) needs { Redis } {
         ])
         match move renewed {
             .Ok(failed) => {
-                for id in reply_texts(failed) {
-                    // Those finished in the meantime have no lock to renew.
+                let missing = reply_texts(failed)
+                // Those finished in the meantime have no lock to renew. The
+                // worker may not have read yet that they are.
+                if !missing.is_empty() { let _ = done.wait_timeout(std.num.min(interval_ms / 4, 100) * 1_000_000) }
+                for id in missing {
                     if worker.active.with({ mut active => active.any({ job => job.id == id }) }) { emit(worker, .Error(.JobLockMissing(id.clone()))) }
                 }
             }

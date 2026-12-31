@@ -103,7 +103,7 @@ priv fn sign_in(fd: std.os.Fd, mut inward: Inward, config: redis.Config, name: s
     if !name.is_empty() { commands.push([.Str("CLIENT"), .Str("SETNAME"), .Str(name.clone())]) }
     if commands.is_empty() { return }
     wire_send(fd, commands)?
-    let replies = wire_receive(mut inward, commands.len())?
+    let replies = wire_receive(mut inward, commands.len(), commands.len())?
     for i in 0..must_pass {
         if replies[i] is .Err(e) { fail .Server(e.clone()) }
     }
@@ -133,12 +133,13 @@ priv fn wire_send(fd: std.os.Fd, commands: [Vec<redis.Arg>]) needs { std.sys.Net
     try { std.sys.Net.send(fd, out.view_of())? } catch { e => fail io_failure(e) }
 }
 
-/// Reads the next `count` replies, in the order of their commands.
-priv fn wire_receive(mut inward: Inward, count: u64) -> Vec<Result<redis.Value, redis.ServerError>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
-    let replies: Vec<Result<redis.Value, redis.ServerError>> = Vec.with_capacity(count)
+/// Waits for `least` replies and returns those that have come by then, up to
+/// `most`, in the order of their commands.
+priv fn wire_receive(mut inward: Inward, least: u64, most: u64) -> Vec<Result<redis.Value, redis.ServerError>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+    let replies: Vec<Result<redis.Value, redis.ServerError>> = Vec.with_capacity(most)
     let deadline_ns = if inward.timeout_ms == 0 { std.u64.MAX } else { std.sys.Clock.now() + inward.timeout_ms * 1_000_000 }
-    while replies.len() < count {
-        while replies.len() < count && inward.at < inward.received.len() {
+    while replies.len() < least {
+        while replies.len() < most && inward.at < inward.received.len() {
             let at = inward.at
             let value = inward.decoder.decode_value(inward.received.view_of(), mut at)?
             inward.at = at
@@ -153,7 +154,7 @@ priv fn wire_receive(mut inward: Inward, count: u64) -> Vec<Result<redis.Value, 
                 },
             }
         }
-        if replies.len() == count { break }
+        if replies.len() >= least { break }
         if inward.at == inward.received.len() {
             inward.received.clear()
             inward.at = 0
@@ -355,10 +356,11 @@ priv fn line_send(lines: Lines, line: Line, commands: [Vec<redis.Arg>]) needs { 
     }
 }
 
-/// Reads the next `count` replies of a line. A failure closes the line.
-priv fn line_receive(lines: Lines, line: Line, count: u64) -> Vec<Result<redis.Value, redis.ServerError>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+/// Reads the next `least` to `most` replies of a line. A failure closes the
+/// line.
+priv fn line_receive(lines: Lines, line: Line, least: u64, most: u64) -> Vec<Result<redis.Value, redis.ServerError>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let inward = take_inward(lines, line)?
-    let received = try wire_receive(mut inward, count)
+    let received = try wire_receive(mut inward, least, most)
     put_halves(lines, line, .None, .Some(inward), received.is_err())
     match move received {
         .Ok(replies) => replies,

@@ -72,10 +72,11 @@ pub shareable service Redis {
     /// Sends commands without waiting for the replies. A failure closes the
     /// line, and says nothing about how many of the commands got through.
     fn line_send(line: Line, commands: [Vec<redis.Arg>]) fails { Error }
-    /// Waits for the next `count` replies, which come in the order of their
-    /// commands. A failure closes the line: also that no reply came within
-    /// the connection's `response_timeout_ms`, or that the task was cancelled.
-    fn line_receive(line: Line, count: u64) -> Vec<Result<redis.Value, redis.ServerError>> fails { Error }
+    /// Waits for `least` replies and returns those that have come by then, up
+    /// to `most`, in the order of their commands. A failure closes the line:
+    /// also that they did not come within the connection's
+    /// `response_timeout_ms`, or that the task was cancelled.
+    fn line_receive(line: Line, least: u64, most: u64) -> Vec<Result<redis.Value, redis.ServerError>> fails { Error }
     /// Closes the line. A task that waits for replies on it fails soon.
     fn line_close(line: Line)
 }
@@ -93,7 +94,7 @@ pub layer Redis.Live: Redis needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.
     }
     fn line_open(connection: Connection, key: str) -> Option<Line> fails { Error } { line_open(pools, lines, connection, key)? }
     fn line_send(line: Line, commands: [Vec<redis.Arg>]) fails { Error } { line_send(lines, line, commands)? }
-    fn line_receive(line: Line, count: u64) -> Vec<Result<redis.Value, redis.ServerError>> fails { Error } { line_receive(lines, line, count)? }
+    fn line_receive(line: Line, least: u64, most: u64) -> Vec<Result<redis.Value, redis.ServerError>> fails { Error } { line_receive(lines, line, least, most)? }
     fn line_close(line: Line) { line_close(lines, line) }
     fn run(connection: Connection, key: str, command: [redis.Arg]) -> redis.Value fails { Error } { pool_run(pools, connection, key, command)? }
     fn run_all(connection: Connection, key: str, commands: [Vec<redis.Arg>], atomic: bool) -> Vec<Result<redis.Value, redis.ServerError>> fails { Error } { pool_run_all(pools, connection, key, commands, atomic)? }

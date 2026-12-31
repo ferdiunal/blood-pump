@@ -229,12 +229,27 @@ priv fn look_after(worker: Worker, mut desk: Desk, is_slow: bool) {
     if desk.called == 0 && (is_slow || desk.trips == 0) { let _ = call_slot(worker, mut desk) }
 }
 
-/// Takes the jobs to end on a round trip, as many as fit in one.
+/// How many jobs to end on the next round trip.
+///
+/// On a line, quick jobs go in two flights of about the same size. While Redis
+/// works on a small one, there would not be enough time to process the jobs
+/// of a large one. What stays behind goes with those of the other flight.
+priv fn trip_size(desk: Desk) -> u64 {
+    if desk.line is .None || desk.slow > 0 || desk.is_receiving || desk.flights.is_empty() { return MAX_TOGETHER }
+    let under_way: u64 = 0
+    for i in 0..desk.flights.len() {
+        if desk.flights.get(i) is .Some(flight) { under_way += flight.endings.len() }
+    }
+    std.num.min((desk.ended.len() + under_way + 1) / 2, MAX_TOGETHER)
+}
+
+/// Takes the jobs to end on a round trip, as many as [[trip_size]] says.
 priv fn leave_with_ended(worker: Worker, mut desk: Desk) -> Step {
+    let most = trip_size(desk)
     let all = std.mem.take(mut desk.ended)
     let endings: Vec<Ending> = []
     for ending in move all {
-        if endings.len() < MAX_TOGETHER {
+        if endings.len() < most {
             if ending.was_slow { desk.slow = desk.slow.saturating_sub(1) }
             endings.push(ending)
         } else {
@@ -425,14 +440,44 @@ priv fn send_jobs(worker: Worker, move flight: Flight, backoff: (BackoffRequest)
 
 /// Reads what became of jobs whose endings were sent, reports it, and puts
 /// the jobs taken along on the desk.
+///
+/// It does not wait for all of them. Redis reads some 16 KiB at a time and
+/// answers what was in there, so the last few replies to a long flight come
+/// along with those to the next one. Waiting for them would leave Redis
+/// without work until both are processed.
 priv fn receive_jobs(worker: Worker, move flight: Flight, backoff: (BackoffRequest) -> Option<u64>) needs { Redis, std.sys.Clock } {
     let Flight { line, endings } = move flight
-    match try Redis.line_receive(line, endings.len()) {
+    match try Redis.line_receive(line, 1, endings.len()) {
         .Ok(replies) => {
+            leave_rest(worker, line, mut endings, replies.len())
             let results = flight_results(worker, line, endings, replies)
             settle_all(worker, move endings, move results, backoff, .Receiving)
         }
         .Err(e) => line_failed(worker, line, move endings, e, backoff, .Receiving),
+    }
+}
+
+/// Puts the jobs of a flight back whose replies have not come yet, after the
+/// first `count`. They join the flight behind them if there is one.
+priv fn leave_rest(worker: Worker, line: Line, mut endings: Vec<Ending>, count: u64) {
+    if count >= endings.len() { return }
+    let rest: Vec<Ending> = []
+    while endings.len() > count {
+        if endings.try_pop() is .Some(ending) { rest.push(ending) }
+    }
+    rest.reverse()
+    worker.desk.with { mut desk =>
+        let is_joined = match desk.flights.front() { .Some(next) => next.line == line, .None => false }
+        if is_joined {
+            if desk.flights.pop_front() is .Some(next) {
+                let Flight { endings: behind, .. } = move next
+                rest.append_move(behind)
+            }
+        } else {
+            // This round trip ends when its slot comes back, the rest goes on.
+            desk.trips += 1
+        }
+        desk.flights.push_front(Flight { line, endings: std.mem.take(mut rest) })
     }
 }
 
