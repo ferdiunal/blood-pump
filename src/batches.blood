@@ -158,7 +158,7 @@ priv fn finish_batch(worker: Worker, mut batch: Batch, backoff: (BackoffRequest)
         }
     }
     if !done.is_empty() {
-        match try complete_reliably(done, values) {
+        match try complete_reliably(worker, done, values) {
             .Ok(results) => {
                 for i in 0..done.len() {
                     match results[i] {
@@ -181,14 +181,14 @@ priv fn finish_batch(worker: Worker, mut batch: Batch, backoff: (BackoffRequest)
     }
 }
 
-/// [[complete_jobs]], trying again if the connection broke underneath.
-priv fn complete_reliably(jobs: [Job], values: [str]) -> Vec<Result<(), Error>> needs { Redis, std.sys.Clock } fails { Error } {
-    match try complete_jobs(jobs, values) {
-        .Err(e) if is_connection_error(e) => [match result {
-            // The first attempt got through after all.
-            .Err(.JobLockMissing(_)) | .Err(.JobNotFound(_)) => .Ok(()),
-            other => other.clone(),
-        } for result in complete_jobs(jobs, values)?],
-        first => first?,
-    }
+/// [[complete_jobs]], [[insist]]ing on it.
+priv fn complete_reliably(worker: Worker, jobs: [Job], values: [str]) -> Vec<Result<(), Error>> needs { Redis, std.sys.Clock } fails { Error } {
+    let (ended, was_repeated) = insist<Vec<Result<(), Error>>>(worker) { try complete_jobs(jobs, values) }
+    let results = ended?
+    if !was_repeated { return results }
+    [match result {
+        // An earlier attempt got through after all.
+        .Err(.JobLockMissing(_)) | .Err(.JobNotFound(_)) => .Ok(()),
+        other => other.clone(),
+    } for result in results]
 }

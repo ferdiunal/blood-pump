@@ -26,7 +26,8 @@ pub struct ConnectionOptions {
     /// The name shown by `CLIENT LIST`.
     pub client_name: str = ""
     pub connect_timeout_ms: u64 = 10_000
-    /// How long to wait for a reply, or zero for ever.
+    /// How long to wait for a reply, or zero for ever. A command also waits
+    /// this long for a cluster that moves its keys or has lost their node.
     pub response_timeout_ms: u64 = 10_000
     pub reconnect: Reconnect = Reconnect {}
 }

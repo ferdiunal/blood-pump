@@ -465,3 +465,54 @@ test "a command that Redis turns away on a line goes again on the pool" {
         assert plain[0] is .Err(.Redis(.Server(_)))
     }
 }
+
+test "a job goes back to the queue although the connections break just then" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let name = "back-${queue.name}"
+        let worker = Worker.open(queue.name, WorkerOptions {
+            connection: ConnectionOptions { client_name: name.clone(), ..test_connection() }
+            prefix: TEST_PREFIX
+            error_delay_ms: 50
+        })?
+        defer worker.close()
+        // Each goes back in a way of its own.
+        let _ = queue.add("now", 1u64, attempts: 2)?
+        let _ = queue.add("later", 1u64, attempts: 2, backoff: .Fixed(1))?
+        let _ = queue.add("limited", 1u64)?
+        let cuts = std.sync.Atomic.new(0u64)
+        let events = run_until(worker, 5) { mut job, _ =>
+            if job.attempts_started > 1 { return .Ok(.Null) }
+            let _ = cuts.fetch_add(cut_named(queue, name), .SeqCst)
+            if job.name == "limited" { .Err(.RateLimited { delay_ms: 10 }) } else { .Err(.Failed("once")) }
+        }
+        assert cuts.load(.SeqCst) >= 3
+        assert events.count({ event => event is .Error(_) }) >= 3
+        assert queue.counts()? == JobCounts { completed: 3 }
+        for id in ["1", "2", "3"] {
+            let job = read_job(queue, id)?
+            assert job.attempts_started == 2 && job.stalled_count == 0
+        }
+    }
+}
+
+test "whether a job was ended is asked again when the connection breaks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        let queue = test_queue()?
+        defer destroy(queue)
+        let name = "asked-${queue.name}"
+        let worker = Worker.open(queue.name, WorkerOptions {
+            connection: ConnectionOptions { client_name: name.clone(), ..test_connection() }
+            prefix: TEST_PREFIX
+            error_delay_ms: 50
+        })?
+        defer worker.close()
+        let _ = queue.add("n", 1u64)?
+        let .Job(job) = take_job(worker.connection, worker.keys, new_claim(worker))? else { fail Error.Failed("no job") }
+        let _ = finish_job(job, .Completed, "null", .Str(""), false)?
+        // What Redis says when the job is ended once more.
+        assert cut_named(queue, name) > 0
+        assert end_result(worker, ending_for(job, 1), .Ok(.Int(-2)))? is .Empty
+    }
+}
