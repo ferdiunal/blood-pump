@@ -772,17 +772,29 @@ priv fn packed_texts(texts: [str]) -> redis.Arg {
     .Bytes(w.finish())
 }
 
+/// How long one stalled check keeps the next one away, by the `stalled-check`
+/// key that the script sets. That is shorter than the wait between checks: a
+/// timer that fires a fraction of a millisecond before the key ends would
+/// otherwise skip a whole interval. The margin is a tenth, at most half a
+/// second, so a queue is still checked about once per interval.
+priv fn stalled_check_life_ms(interval_ms: u64) -> u64 {
+    let margin_ms = std.num.min(std.num.max(interval_ms / 10, 1), 500)
+    // `PX 0` is an error.
+    std.num.max(interval_ms - margin_ms, 1)
+}
+
 /// Takes back the jobs of dead workers, regularly, until `done`.
 priv fn check_stalled(worker: Worker, done: std.sync.WaitFlag) needs { Redis, std.sys.Clock } {
     if worker.options.skip_stalled_check { return }
     let interval_ms = worker.options.stalled_interval_ms
     let keys = keys_of(worker.keys, ["stalled", "wait", "active", "stalled-check", "meta", "paused", "marker", "events", "repeat"])
+    let life_ms = stalled_check_life_ms(interval_ms)
     while !done.wait_timeout(interval_ms * 1_000_000) {
         let checked = try run_script(worker.connection, SCRIPT_MOVE_STALLED_JOBS_TO_WAIT, keys, [
             .Uint(worker.options.max_stalled_count),
             .Str(key_prefix(worker.keys)),
             .Uint(now_ms()),
-            .Uint(interval_ms),
+            .Uint(life_ms),
         ])
         match move checked {
             .Ok(stalled) => {
