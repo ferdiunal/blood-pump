@@ -29,14 +29,27 @@ test "a line takes commands ahead of the replies, which come in order" {
         Redis.line_send(line, [echo("a")])?
         Redis.line_send(line, [echo("b"), [.Str("NOSUCHCOMMAND")], echo("c")])?
         Redis.line_send(line, [echo("d")])?
-        assert Redis.line_receive(line, 1)?.map({ reply => text_of(reply) }) == ["a"]
-        let middle = Redis.line_receive(line, 3)?
+        assert Redis.line_receive(line, 1, 1)?.map({ reply => text_of(reply) }) == ["a"]
+        let middle = Redis.line_receive(line, 3, 3)?
         assert text_of(middle[0]) == "b" && text_of(middle[1]).starts_with("error: ERR unknown command") && text_of(middle[2]) == "c"
         // Replies can also be taken in other portions than they were asked for.
         Redis.line_send(line, [echo("e"), echo("f")])?
-        assert Redis.line_receive(line, 2)?.map({ reply => text_of(reply) }) == ["d", "e"]
-        assert Redis.line_receive(line, 1)?.map({ reply => text_of(reply) }) == ["f"]
-        assert Redis.line_receive(line, 0)?.is_empty()
+        assert Redis.line_receive(line, 2, 2)?.map({ reply => text_of(reply) }) == ["d", "e"]
+        assert Redis.line_receive(line, 1, 1)?.map({ reply => text_of(reply) }) == ["f"]
+        assert Redis.line_receive(line, 0, 0)?.is_empty()
+    }
+}
+
+test "a line returns the replies that have come, without waiting for the rest" {
+    provide { std.sys.Host, Redis.Live } {
+        let (connection, opened) = test_line(test_connection())?
+        defer Redis.close(connection)
+        let .Some(line) = opened else { return }
+        // The last one takes a second.
+        Redis.line_send(line, [echo("a"), echo("b"), [.Str("BLPOP"), .Str("{test}:line:none"), .Str("1")]])?
+        assert Redis.line_receive(line, 1, 3)?.map({ reply => text_of(reply) }) == ["a", "b"]
+        let rest = Redis.line_receive(line, 1, 1)?
+        assert rest.len() == 1 && rest[0] == .Ok(.Null)
     }
 }
 
@@ -47,7 +60,7 @@ test "replies larger than one read arrive whole" {
         let .Some(line) = opened else { return }
         let long = "x".repeat(300_000)
         Redis.line_send(line, [echo(long), echo("after"), echo(long)])?
-        let replies = Redis.line_receive(line, 3)?
+        let replies = Redis.line_receive(line, 3, 3)?
         assert text_of(replies[0]).len() == 300_000 && text_of(replies[1]) == "after" && text_of(replies[2]) == long
     }
 }
@@ -61,10 +74,10 @@ test "what was read is dropped as replies are taken, also in the middle of one" 
         let texts: Vec<str> = ["$i".repeat(50_000) for i in 0..9u64]
         Redis.line_send(line, [echo(text) for text in texts])?
         for i in 0..9u64 {
-            assert text_of(Redis.line_receive(line, 1)?[0]) == texts[i]
+            assert text_of(Redis.line_receive(line, 1, 1)?[0]) == texts[i]
         }
         Redis.line_send(line, [echo("end")])?
-        assert text_of(Redis.line_receive(line, 1)?[0]) == "end"
+        assert text_of(Redis.line_receive(line, 1, 1)?[0]) == "end"
     }
 }
 
@@ -76,7 +89,7 @@ test "a line signs in like the pool, under its name and in its database" {
         defer Redis.close(connection)
         let .Some(line) = opened else { return }
         Redis.line_send(line, [[.Str("CLIENT"), .Str("GETNAME")], [.Str("CLIENT"), .Str("INFO")]])?
-        let replies = Redis.line_receive(line, 2)?
+        let replies = Redis.line_receive(line, 2, 2)?
         assert text_of(replies[0]) == "line-test"
         assert clustered || text_of(replies[1]).contains(" db=3 ")
     }
@@ -90,21 +103,21 @@ test "a line that fails is closed, and so are the lines of a closed pool" {
         // No reply within the time allowed.
         Redis.line_send(line, [[.Str("BLPOP"), .Str("{test}:line:none"), .Str("1")]])?
         let started = now_ms()
-        assert (try Redis.line_receive(line, 1)) is .Err(.Redis(.Timeout(_)))
+        assert (try Redis.line_receive(line, 1, 1)) is .Err(.Redis(.Timeout(_)))
         assert now_ms() - started >= 150 && now_ms() - started < 900
         assert (try Redis.line_send(line, [echo("a")])) is .Err(.ConnectionClosed)
-        assert (try Redis.line_receive(line, 1)) is .Err(.ConnectionClosed)
+        assert (try Redis.line_receive(line, 1, 1)) is .Err(.ConnectionClosed)
 
         // The server ends the connection.
         let .Some(second) = Redis.line_open(connection, "{test}:line")? else { return }
         Redis.line_send(second, [echo("a"), [.Str("QUIT")], echo("b")])?
-        assert (try Redis.line_receive(second, 3)) is .Err(.Redis(_))
+        assert (try Redis.line_receive(second, 3, 3)) is .Err(.Redis(_))
         assert (try Redis.line_send(second, [echo("a")])) is .Err(.ConnectionClosed)
 
         let .Some(third) = Redis.line_open(connection, "{test}:line")? else { return }
         Redis.line_send(third, [echo("a")])?
         Redis.close(connection)
-        assert (try Redis.line_receive(third, 1)) is .Err(.ConnectionClosed)
+        assert (try Redis.line_receive(third, 1, 1)) is .Err(.ConnectionClosed)
         Redis.line_close(third)
     }
 }
@@ -117,7 +130,7 @@ test "one task sends while another waits for the replies" {
         scope {
             let reader: std.tasks.Task<Vec<str>, std.tasks.NoError> = fork {
                 let texts: Vec<str> = []
-                match try Redis.line_receive(line, 3) {
+                match try Redis.line_receive(line, 3, 3) {
                     .Ok(replies) => for reply in replies { texts.push(text_of(reply)) },
                     .Err(e) => texts.push("$e"),
                 }
@@ -125,14 +138,14 @@ test "one task sends while another waits for the replies" {
             }
             let _ = pause(50)
             // The half that reads is taken, the other one is free.
-            assert (try Redis.line_receive(line, 1)) is .Err(.InvalidConfig(_))
+            assert (try Redis.line_receive(line, 1, 1)) is .Err(.InvalidConfig(_))
             assert (try Redis.line_send(line, [echo("a")])).is_ok()
             let _ = pause(20)
             assert (try Redis.line_send(line, [echo("b"), echo("c")])).is_ok()
             assert reader.join_ok() == ["a", "b", "c"]
         }
         Redis.line_send(line, [echo("d")])?
-        assert text_of(Redis.line_receive(line, 1)?[0]) == "d"
+        assert text_of(Redis.line_receive(line, 1, 1)?[0]) == "d"
     }
 }
 
@@ -143,7 +156,7 @@ test "closing a line, or cancelling the task, ends a wait for replies" {
         let .Some(line) = opened else { return }
         let started = now_ms()
         scope {
-            let reader: std.tasks.Task<bool, std.tasks.NoError> = fork { (try Redis.line_receive(line, 1)).is_err() }
+            let reader: std.tasks.Task<bool, std.tasks.NoError> = fork { (try Redis.line_receive(line, 1, 1)).is_err() }
             let _ = pause(50)
             Redis.line_close(line)
             assert reader.join_ok()
@@ -152,7 +165,7 @@ test "closing a line, or cancelling the task, ends a wait for replies" {
 
         let .Some(second) = Redis.line_open(connection, "{test}:line")? else { return }
         scope {
-            let reader: std.tasks.Task<bool, std.tasks.NoError> = fork { (try Redis.line_receive(second, 1)).is_err() }
+            let reader: std.tasks.Task<bool, std.tasks.NoError> = fork { (try Redis.line_receive(second, 1, 1)).is_err() }
             let _ = pause(50)
             reader.cancel()
         }

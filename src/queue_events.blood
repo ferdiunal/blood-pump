@@ -115,7 +115,7 @@ pub fn QueueEvents.next(mut events: QueueEvents, wait_ms: Option<u64> = .None) -
             .Err(e) => {
                 if std.tasks.scope_cancelled() { return .None }
                 failures += 1
-                if failures > 1 || !is_connection_error(e) { fail e }
+                if failures > 1 || !is_passing(e) { fail e }
             }
         }
         if wait_ms is .Some(limit) {

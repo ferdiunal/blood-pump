@@ -17,8 +17,8 @@ namespace bullmq
 /// processes shorter ones in a row keeps up with what Redis can end.
 priv const SLOW_JOB_NS: u64 = 50_000
 
-/// How many round trips quick jobs share. With two, Redis has the jobs of one
-/// to work on while those of the other are processed.
+/// How many round trips quick jobs share without a line. With two, Redis has
+/// the jobs of one to work on while those of the other are processed.
 priv const SHARED_TRIPS: u64 = 2
 
 /// How long a slot leaves the others alone before it looks whether they get
@@ -153,11 +153,15 @@ priv fn call_slot(worker: Worker, mut desk: Desk) -> bool {
     true
 }
 
-/// Whether a round trip may start for the jobs that wait to be ended. Quick
-/// ones wait for one of the shared round trips to come back, unless they fill
-/// one.
+/// Whether a round trip may start for the jobs that wait to be ended.
+///
+/// On a line it may at any time: a slot asks once it has nothing else to do,
+/// and the farther away Redis is, the more has to be under way to keep it
+/// busy. On the pool, each takes a slot and a connection. There, quick jobs
+/// wait for one of the shared round trips to come back, unless they fill one.
 priv fn may_end(desk: Desk) -> bool {
-    !desk.ended.is_empty() && !desk.is_sending && (desk.trips < SHARED_TRIPS || desk.slow > 0 || desk.ended.len() >= MAX_TOGETHER)
+    if desk.ended.is_empty() || desk.is_sending { return false }
+    desk.line is .Some(_) || desk.trips < SHARED_TRIPS || desk.slow > 0 || desk.ended.len() >= MAX_TOGETHER
 }
 
 /// Whether a slot that holds all quick jobs should end those it has processed
@@ -425,14 +429,44 @@ priv fn send_jobs(worker: Worker, move flight: Flight, backoff: (BackoffRequest)
 
 /// Reads what became of jobs whose endings were sent, reports it, and puts
 /// the jobs taken along on the desk.
+///
+/// It does not wait for all of them. Redis reads some 16 KiB at a time and
+/// answers what was in there, so the last few replies to a long flight come
+/// along with those to the next one. Waiting for them would leave Redis
+/// without work until both are processed.
 priv fn receive_jobs(worker: Worker, move flight: Flight, backoff: (BackoffRequest) -> Option<u64>) needs { Redis, std.sys.Clock } {
     let Flight { line, endings } = move flight
-    match try Redis.line_receive(line, endings.len()) {
+    match try Redis.line_receive(line, 1, endings.len()) {
         .Ok(replies) => {
+            leave_rest(worker, line, mut endings, replies.len())
             let results = flight_results(worker, line, endings, replies)
             settle_all(worker, move endings, move results, backoff, .Receiving)
         }
         .Err(e) => line_failed(worker, line, move endings, e, backoff, .Receiving),
+    }
+}
+
+/// Puts the jobs of a flight back whose replies have not come yet, after the
+/// first `count`. They join the flight behind them if there is one.
+priv fn leave_rest(worker: Worker, line: Line, mut endings: Vec<Ending>, count: u64) {
+    if count >= endings.len() { return }
+    let rest: Vec<Ending> = []
+    while endings.len() > count {
+        if endings.try_pop() is .Some(ending) { rest.push(ending) }
+    }
+    rest.reverse()
+    worker.desk.with { mut desk =>
+        let is_joined = match desk.flights.front() { .Some(next) => next.line == line, .None => false }
+        if is_joined {
+            if desk.flights.pop_front() is .Some(next) {
+                let Flight { endings: behind, .. } = move next
+                rest.append_move(behind)
+            }
+        } else {
+            // This round trip ends when its slot comes back, the rest goes on.
+            desk.trips += 1
+        }
+        desk.flights.push_front(Flight { line, endings: std.mem.take(mut rest) })
     }
 }
 
@@ -445,25 +479,27 @@ priv fn was_turned_away(error: redis.ServerError) -> bool {
 
 /// What became of the jobs of a round trip on a line, in their order.
 priv fn flight_results(worker: Worker, line: Line, endings: [Ending], replies: [Result<redis.Value, redis.ServerError>]) -> Vec<Result<Fetched, Error>> needs { Redis, std.sys.Clock } {
-    let results: Vec<Result<Fetched, Error>> = []
-    let has_moved = false
+    let has_moved = replies.any({ reply => redirect_in(reply) is .Some(_) })
+    let refused: Vec<Ending> = []
     for i in 0..endings.len() {
-        let turned_away = match replies[i] {
-            .Err(e) => {
-                if redirect_of(e) is .Some(_) { has_moved = true }
-                was_turned_away(e)
-            }
-            .Ok(_) => false,
+        if replies[i] is .Err(e) {
+            if was_turned_away(e) { refused.push(endings[i].clone()) }
         }
-        if turned_away {
-            let again: Result<Vec<Result<Fetched, Error>>, Error> = try end_together(worker, endings[i..i + 1])
-            match move again {
-                .Ok(ended) => results.push(ended.try_pop() ?? .Err(.ConnectionClosed)),
-                .Err(e) => results.push(.Err(e)),
-            }
-        } else {
+    }
+    let ended: Result<Vec<Result<Fetched, Error>>, Error> = if refused.is_empty() { .Ok([]) } else { try end_together(worker, refused) }
+    let results: Vec<Result<Fetched, Error>> = []
+    let next: u64 = 0
+    for i in 0..endings.len() {
+        let was_refused = match replies[i] { .Err(e) => was_turned_away(e), .Ok(_) => false }
+        if !was_refused {
             results.push(end_result(worker, endings[i], replies[i]))
+            continue
         }
+        match ended {
+            .Ok(others) => results.push(others[next].clone()),
+            .Err(e) => results.push(.Err(e.clone())),
+        }
+        next += 1
     }
     if has_moved {
         // The line leads to a node that no longer serves the queue. What else
@@ -494,7 +530,7 @@ priv fn settle_all(
     for ending in move endings {
         let result: Result<Fetched, Error> = results.try_pop() ?? .Err(.ConnectionClosed)
         let lost: Option<Error> = match result {
-            .Err(e) if is_connection_error(e) && !is_giving_up(worker) => .Some(e.clone()),
+            .Err(e) if is_passing(e) && may_repeat(worker, ending.tries) => .Some(e.clone()),
             _ => .None,
         }
         if lost is .Some(e) {
@@ -521,7 +557,7 @@ priv fn settle_all(
 }
 
 /// Puts jobs back to be ended again after their round trip failed as a whole,
-/// or gives them up if the worker is closing.
+/// or gives them up if [[may_repeat]] says so.
 priv fn trip_failed(
     worker: Worker,
     move endings: Vec<Ending>,
@@ -534,23 +570,23 @@ priv fn trip_failed(
     let again: Vec<Ending> = []
     let freed: u64 = 0
     // Whatever fails on a line, a connection of the pool may still get through.
-    if (is_connection_error(error) || trip != .Pooled) && !is_giving_up(worker) {
-        emit(worker, .Error(error.clone()))
-        // One lost connection is replaced at once.
-        let is_first = endings.all({ ending => ending.tries == 0 })
-        if !is_first { let _ = pause(worker.options.error_delay_ms) }
-        for ending in move endings {
+    let is_worth_it = is_passing(error) || trip != .Pooled
+    let repeats = false
+    for ending in move endings {
+        if is_worth_it && may_repeat(worker, ending.tries) {
+            if ending.tries > 0 { repeats = true }
             ending.tries += 1
             again.push(ending)
+            continue
         }
-    } else {
-        for ending in move endings {
-            match settle(worker, move ending, .Err(error.clone()), backoff) {
-                .Again(other) => again.push(other),
-                _ => freed += 1,
-            }
+        match settle(worker, move ending, .Err(error.clone()), backoff) {
+            .Again(other) => again.push(other),
+            _ => freed += 1,
         }
     }
+    if !again.is_empty() { emit(worker, .Error(error.clone())) }
+    // One lost connection is replaced at once.
+    if repeats { let _ = pause(worker.options.error_delay_ms) }
     worker.desk.with { mut desk => put_down(worker, mut desk, mut next, mut again) }
     free_slots(worker, freed)
 }
@@ -630,11 +666,6 @@ priv fn close_line(worker: Worker) needs { Redis } {
     if line is .Some(open) { Redis.line_close(open) }
 }
 
-/// Whether the worker no longer waits for Redis to come back.
-priv fn is_giving_up(worker: Worker) -> bool {
-    worker.stopping.load(.SeqCst) || worker.abandoning.load(.SeqCst) || std.tasks.scope_cancelled()
-}
-
 /// Ends jobs in one round trip, each taking another job along if the worker
 /// wants more. The results are in the order of `endings`.
 priv fn end_together(worker: Worker, endings: [Ending]) -> Vec<Result<Fetched, Error>> needs { Redis, std.sys.Clock } fails { Error } {
@@ -650,15 +681,18 @@ priv fn end_result(worker: Worker, ending: Ending, reply: Result<redis.Value, re
     match move result {
         // An earlier attempt got through after all, and may have taken a job.
         .Err(.JobNotFound(_)) if ending.tries > 0 => .Ok(held_job(worker, ending.job.claim)),
-        .Err(.JobLockMissing(id)) if ending.tries > 0 => match try was_ended(worker, ending.job) {
-            .Ok(true) => .Ok(held_job(worker, ending.job.claim)),
-            // The lock ran out while Redis was away, and the job runs again.
-            .Ok(false) => .Err(.JobLockMissing(id)),
-            .Err(e) => {
-                doubt(worker, ending.job.claim, e)
-                .Err(.JobLockMissing(id))
+        .Err(.JobLockMissing(id)) if ending.tries > 0 => {
+            let (answer, _) = insist<bool>(worker) { try was_ended(worker, ending.job) }
+            match answer {
+                .Ok(true) => .Ok(held_job(worker, ending.job.claim)),
+                // The lock ran out while Redis was away, and the job runs again.
+                .Ok(false) => .Err(.JobLockMissing(id)),
+                .Err(e) => {
+                    doubt(worker, ending.job.claim, e)
+                    .Err(.JobLockMissing(id))
+                }
             }
-        },
+        }
         other => other,
     }
 }
@@ -670,7 +704,7 @@ priv fn was_ended(worker: Worker, job: Job) -> bool needs { Redis } fails { Erro
 }
 
 /// The job that a lost reply would have brought, if there is one.
-priv fn held_job(worker: Worker, claim: Claim) -> Fetched needs { Redis } {
+priv fn held_job(worker: Worker, claim: Claim) -> Fetched needs { Redis, std.sys.Clock } {
     match try held_jobs(worker.connection, worker.keys, claim) {
         .Ok(jobs) => match jobs.try_pop() {
             .Some(job) => .Job(job),
@@ -734,7 +768,7 @@ priv fn again_or_free(move ending: Option<Ending>) -> Settled {
 /// Ends one job in a round trip of its own, and returns the job taken along if
 /// `fetch_next` allows for one.
 priv fn end_alone(worker: Worker, move ending: Ending, fetch_next: bool, backoff: (BackoffRequest) -> Option<u64>) -> Option<Job> needs { Redis, std.sys.Clock } {
-    let result: Result<Fetched, Error> = try finish_reliably(ending.job, ending.state, ending.outcome, ending.fields, fetch_next && wants_next(worker))
+    let result: Result<Fetched, Error> = try finish_reliably(worker, ending.job, ending.state, ending.outcome, ending.fields, fetch_next && wants_next(worker))
     match settle(worker, move ending, move result, backoff) {
         .Next(taken) => taken.jobs.try_pop(),
         .Again(other) => end_alone(worker, move other, fetch_next, backoff),

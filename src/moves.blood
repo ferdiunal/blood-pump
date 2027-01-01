@@ -229,15 +229,16 @@ priv fn fetched_after(job: Job, reply: redis.Value, admitted: [str]) -> Fetched 
 }
 
 /// The active jobs locked with the claim's token. A worker holds them without
-/// knowing if the reply to taking them got lost.
-priv fn held_jobs(connection: Connection, keys: Keys, claim: Claim) -> Vec<Job> needs { Redis } fails { Error } {
+/// knowing if the reply to taking them got lost. Those whose groups allow no
+/// more go back.
+priv fn held_jobs(connection: Connection, keys: Keys, claim: Claim) -> Vec<Job> needs { Redis, std.sys.Clock } fails { Error } {
     let items = reply_items(run_script(connection, SCRIPT_HELD_JOBS, [keys.key("active")], [.Str(key_prefix(keys)), text_arg(claim.token)])?)
     let jobs: Vec<Job> = []
     let i: u64 = 0
     while i + 1 < items.len() {
         let job = job_from_hash(connection, keys, reply_text(items[i]) ?? "", reply_hash(items[i + 1]))
         job.claim = claim.clone()
-        jobs.push(job)
+        if may_run(job, [])? { jobs.push(job) }
         i += 2
     }
     jobs

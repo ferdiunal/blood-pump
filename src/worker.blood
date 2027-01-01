@@ -313,13 +313,13 @@ priv fn drive(worker: Worker, failures: u64) -> u64 needs { Redis, std.tasks.Tas
 /// Remembers a claim whose jobs may have been taken although asking for them
 /// failed.
 priv fn doubt(worker: Worker, claim: Claim, error: Error) {
-    if !is_connection_error(error) { return }
+    if !is_passing(error) { return }
     worker.doubts.with { mut doubts => doubts.push(claim.clone()) }
 }
 
 /// Starts the jobs that lost replies would have brought, once Redis answers
 /// again. Otherwise they would stay active until their locks expire.
-priv fn take_held(worker: Worker, in_batches: bool) needs { Redis } {
+priv fn take_held(worker: Worker, in_batches: bool) needs { Redis, std.sys.Clock } {
     let claims: Vec<Claim> = worker.doubts.with { mut doubts => std.mem.take(mut doubts) }
     for claim in claims {
         match try held_jobs(worker.connection, worker.keys, claim) {
@@ -544,7 +544,7 @@ priv fn continue_schedule(worker: Worker, job: Job) -> bool needs { Redis, std.s
         .Ok(_) => true,
         .Err(e) => {
             emit(worker, .Error(.Failed("Cannot schedule the job after ${job.id}: $e")))
-            !is_connection_error(e)
+            !is_passing(e)
         }
     }
 }
@@ -567,23 +567,70 @@ priv fn wants_next(worker: Worker) -> bool needs { std.sys.Clock } {
     now_ms() >= worker.limited_until_ms.load(.SeqCst) && !worker.stopping.load(.SeqCst) && !worker.paused.load(.SeqCst) && worker.busy.load(.SeqCst) <= worker.concurrency.load(.SeqCst)
 }
 
-priv fn is_connection_error(error: Error) -> bool {
+/// Whether a command that failed may get through later: the connection broke,
+/// or Redis turned the command away for now, as a cluster does while it moves
+/// the queue.
+priv fn is_passing(error: Error) -> bool {
     match error {
+        .Redis(.Server(e)) => was_turned_away(e),
         .Redis(e) => is_worth_retrying(e),
         _ => false,
     }
 }
 
-/// Finishes a job, trying again if the connection broke underneath. Returns the
-/// job taken along, or why there is none.
-priv fn finish_reliably(job: Job, state: JobState, outcome: str, fields: redis.Arg, fetch_next: bool) -> Fetched needs { Redis, std.sys.Clock } fails { Error } {
-    match try finish_job(job, state, outcome, fields, fetch_next) {
-        .Err(e) if is_connection_error(e) => match try finish_job(job, state, outcome, fields, fetch_next) {
-            // The first attempt got through after all.
-            .Err(.JobLockMissing(_)) | .Err(.JobNotFound(_)) => .Empty,
-            again => again?,
-        },
-        first => first?,
+/// Whether to repeat a command for a job after `tries` failures. A worker that
+/// is closing does not wait for Redis to come back, but replaces a connection.
+priv fn may_repeat(worker: Worker, tries: u64) -> bool {
+    !worker.abandoning.load(.SeqCst) && !std.tasks.scope_cancelled() && (tries == 0 || !worker.stopping.load(.SeqCst))
+}
+
+/// Runs a command that takes a job out of the active state, again and again
+/// while it cannot get through. Otherwise the job would stay active until its
+/// lock expires. Also returns whether it took several attempts, any of which
+/// may have got through although its reply was lost.
+priv fn insist<T>(worker: Worker, command: () -> Result<T, Error>) -> (Result<T, Error>, bool) needs { std.sys.Clock } {
+    let tries: u64 = 0
+    while true {
+        let result = command()
+        let failure: Option<Error> = match result {
+            .Err(e) if is_passing(e) && may_repeat(worker, tries) => .Some(e.clone()),
+            _ => .None,
+        }
+        let .Some(e) = failure else { return (result, tries > 0) }
+        emit(worker, .Error(e))
+        // One lost connection is replaced at once.
+        if tries > 0 { let _ = pause(worker.options.error_delay_ms) }
+        tries += 1
+    }
+    (.Err(.ConnectionClosed), true)
+}
+
+/// Whether a script refused a job because it is no longer this worker's.
+priv fn has_left(error: Error) -> bool {
+    match error {
+        .JobNotFound(_) | .JobLockMissing(_) | .JobNotInState { .. } => true,
+        .Script { code, .. } => ScriptCode.from_code(code) is .LockMismatch,
+        _ => false,
+    }
+}
+
+/// [[insist]]s on a command that returns a job to the queue.
+priv fn put_back(worker: Worker, command: () -> Result<(), Error>) -> Result<(), Error> needs { std.sys.Clock } {
+    match insist<()>(worker, command) {
+        // An earlier attempt got through after all.
+        (.Err(e), true) if has_left(e) => .Ok(()),
+        (result, _) => result,
+    }
+}
+
+/// Finishes a job, [[insist]]ing on it. Returns the job taken along, or why
+/// there is none.
+priv fn finish_reliably(worker: Worker, job: Job, state: JobState, outcome: str, fields: redis.Arg, fetch_next: bool) -> Fetched needs { Redis, std.sys.Clock } fails { Error } {
+    let (result, was_repeated) = insist<Fetched>(worker) { try finish_job(job, state, outcome, fields, fetch_next) }
+    match result {
+        // An earlier attempt got through after all, and may have taken a job.
+        .Err(.JobLockMissing(_)) | .Err(.JobNotFound(_)) if was_repeated => if fetch_next { held_job(worker, job.claim) } else { .Empty },
+        other => other?,
     }
 }
 
@@ -606,14 +653,13 @@ priv fn fail_job(worker: Worker, move job: Job, error: Error, backoff: (BackoffR
     match error {
         .Delayed | .Waiting | .WaitingChildren => return .None,
         .RateLimited { delay_ms } => {
-            if (try requeue_limited(worker, job, delay_ms)) is .Err(e) { emit(worker, .Error(e.clone())) }
+            let moved = put_back(worker) { try requeue_limited(worker, job, delay_ms) }
+            if moved is .Err(e) { emit(worker, .Error(e)) }
             return .None
         }
         .GroupRateLimited { delay_ms } if is_grouped(job) => {
-            match try send_back(job, delay_ms, true) {
-                .Ok(_) => {}
-                .Err(e) => emit(worker, .Error(e)),
-            }
+            let moved = put_back(worker) { try { let _ = send_back(job, delay_ms, true)? } }
+            if moved is .Err(e) { emit(worker, .Error(e)) }
             return .None
         }
         _ => {}
@@ -623,8 +669,8 @@ priv fn fail_job(worker: Worker, move job: Job, error: Error, backoff: (BackoffR
     let fields = record_failure(mut job, reason)
     let moved: Result<(), Error> = match delay {
         .None => return .Some(Ending { job, state: .Failed, outcome: reason, value: .Null, fields, was_slow, tries: 0 }),
-        .Some(0) => try retry_now(job, fields),
-        .Some(delay_ms) => try delay_job(job, delay_ms, true, fields),
+        .Some(0) => put_back(worker) { try retry_now(job, fields) },
+        .Some(delay_ms) => put_back(worker) { try delay_job(job, delay_ms, true, fields) },
     }
     emit(worker, .Failed { id: job.id.clone(), reason, will_retry: true })
     if moved is .Err(e) { emit(worker, .Error(e)) }
@@ -693,7 +739,12 @@ priv fn renew_locks(worker: Worker, done: std.sync.WaitFlag) needs { Redis } {
             ([job.id.clone() for job in active], [job.token.clone() for job in active])
         }
         if ids.is_empty() { continue }
-        let renewed = try run_script(worker.connection, SCRIPT_EXTEND_LOCKS, [worker.keys.key("stalled")], [
+        // The script declares the stalled jobs only. The locks are named too
+        // because a cluster that moves them must not run it half way.
+        let keys: Vec<str> = [worker.keys.key("stalled")]
+        for id in ids { keys.push("${worker.keys.job(id)}:lock") }
+        let script = Script { keys: keys.len(), ..SCRIPT_EXTEND_LOCKS.clone() }
+        let renewed = try run_script(worker.connection, script, keys, [
             .Str(key_prefix(worker.keys)),
             packed_texts(tokens),
             packed_texts(ids),
@@ -701,8 +752,11 @@ priv fn renew_locks(worker: Worker, done: std.sync.WaitFlag) needs { Redis } {
         ])
         match move renewed {
             .Ok(failed) => {
-                for id in reply_texts(failed) {
-                    // Those finished in the meantime have no lock to renew.
+                let missing = reply_texts(failed)
+                // Those finished in the meantime have no lock to renew. The
+                // worker may not have read yet that they are.
+                if !missing.is_empty() { let _ = done.wait_timeout(std.num.min(interval_ms / 4, 100) * 1_000_000) }
+                for id in missing {
                     if worker.active.with({ mut active => active.any({ job => job.id == id }) }) { emit(worker, .Error(.JobLockMissing(id.clone()))) }
                 }
             }

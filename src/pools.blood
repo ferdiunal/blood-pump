@@ -1,8 +1,12 @@
 /// The connection pools behind [[Redis.Live]].
 namespace bullmq
 
-/// Most times a command follows a cluster redirect before giving up.
+/// Most times in a row that a command follows a cluster redirect before giving
+/// up.
 priv const MAX_REDIRECTS: u64 = 16
+
+/// How long a command waits before it asks a busy cluster again.
+priv const CLUSTER_PAUSE_MS: u64 = 100
 
 /// A connection that nobody is using.
 priv struct IdleClient {
@@ -390,25 +394,26 @@ priv fn redirect_of(error: redis.ServerError) -> Option<Redirect> {
     }
 }
 
-/// Runs `body` on the node serving `key`, following cluster redirects.
+/// Runs `body` on the node serving `key`, following cluster redirects. While
+/// the cluster moves the key or has lost a node, waits for as long as Redis may
+/// take to answer.
 ///
 /// `refusal` finds the error in a reply that may be a redirect; the node has
-/// then done nothing yet, so sending the commands again is safe.
+/// then done nothing yet, so sending the commands again is safe. `body` is told
+/// whether to put `ASKING` before each command.
 priv fn with_node<T>(
     pools: Pools,
     connection: Connection,
     key: str,
-    body: (mut redis.Client) -> Result<T, redis.Error> from {},
+    body: (mut redis.Client, bool) -> Result<T, redis.Error> from {},
     refusal: (T) -> Option<redis.ServerError>,
 ) -> T needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
     let node = node_for(pools, connection, key)?
     let asking = false
     let redirects: u64 = 0
+    let started = std.sys.Clock.now()
     while true {
-        let result: Result<T, redis.Error> = with_client(pools, connection, node) { mut client =>
-            if asking { let _ = try client.cmd([.Str("ASKING")]) }
-            body(mut client)
-        }?
+        let result: Result<T, redis.Error> = with_client(pools, connection, node) { mut client => body(mut client, asking) }?
         asking = false
         let refused: Option<redis.ServerError> = match result {
             .Ok(reply) => refusal(reply),
@@ -419,6 +424,9 @@ priv fn with_node<T>(
             .None
         } else {
             match refused { .Some(e) => redirect_of(e), .None => .None }
+        }
+        if redirect is .Some(.Later) {
+            if std.sys.Clock.now() - started >= patience_ns(pools, connection) { redirect = .None }
         }
         redirects += 1
         match move redirect {
@@ -439,12 +447,24 @@ priv fn with_node<T>(
                 asking = true
             }
             .Some(.Later) => {
-                if !pause(100) { fail .ConnectionClosed }
+                if !pause(CLUSTER_PAUSE_MS) { fail .ConnectionClosed }
                 node = node_for(pools, connection, key)?
+                redirects = 0
             }
         }
     }
     fail .ConnectionClosed
+}
+
+/// How long to wait for a cluster that cannot run a command just now.
+priv fn patience_ns(pools: Pools, connection: Connection) -> u64 {
+    let timeout_ms: u64 = std.sync.Shared.with_mutex(pools.state) { mut state =>
+        match pool_index(state, connection) {
+            .Some(index) => state.pools[index].options.response_timeout_ms,
+            .None => 0,
+        }
+    }
+    if timeout_ms == 0 { std.u64.MAX } else { timeout_ms.saturating_mul(1_000_000) }
 }
 
 priv fn pool_run(pools: Pools, connection: Connection, key: str, command: [redis.Arg]) -> redis.Value needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
@@ -459,7 +479,10 @@ priv fn pool_run(pools: Pools, connection: Connection, key: str, command: [redis
             }
         }
     }
-    with_node<redis.Value>(pools, connection, key, { mut client => try client.cmd(command) }, { _ => .None })?
+    with_node<redis.Value>(pools, connection, key, { mut client, asking =>
+        if asking { let _ = try client.cmd([.Str("ASKING")]) }
+        try client.cmd(command)
+    }, { _ => .None })?
 }
 
 priv fn pool_run_all(
@@ -470,20 +493,65 @@ priv fn pool_run_all(
     atomic: bool,
 ) -> Vec<Result<redis.Value, redis.ServerError>> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
     if commands.is_empty() { return [] }
-    let replies = with_node<Vec<Result<redis.Value, redis.ServerError>>>(
-        pools,
-        connection,
-        key,
-        { mut client =>
-            let pipeline = redis.Pipeline.new()
-            if atomic { pipeline.cmd([.Str("MULTI")]) }
-            for command in commands { pipeline.cmd(command) }
-            if atomic { pipeline.cmd([.Str("EXEC")]) }
-            try client.exec_pipeline(move pipeline)
-        },
-        { replies => first_error(replies) },
-    )?
-    if atomic { transaction_replies(move replies)? } else { replies }
+    if atomic {
+        let replies = with_node<Vec<Result<redis.Value, redis.ServerError>>>(
+            pools,
+            connection,
+            key,
+            { mut client, asking =>
+                let pipeline = redis.Pipeline.new()
+                if asking { pipeline.cmd([.Str("ASKING")]) }
+                pipeline.cmd([.Str("MULTI")])
+                for command in commands { pipeline.cmd(command) }
+                pipeline.cmd([.Str("EXEC")])
+                try client.exec_pipeline(move pipeline)
+            },
+            { replies => first_error(replies) },
+        )?
+        return transaction_replies(move replies)?
+    }
+    // Each command stands for itself. Those a node turned away go again, and
+    // only those, because the others have run.
+    let replies: Vec<Result<redis.Value, redis.ServerError>> = []
+    let left: Vec<u64> = [i for i in 0..commands.len()]
+    while true {
+        let part = with_node<Vec<Result<redis.Value, redis.ServerError>>>(
+            pools,
+            connection,
+            key,
+            { mut client, asking =>
+                let pipeline = redis.Pipeline.new()
+                for i in left {
+                    if asking { pipeline.cmd([.Str("ASKING")]) }
+                    pipeline.cmd(commands[i])
+                }
+                let all = try client.exec_pipeline(move pipeline)
+                if asking { every_second(move all) } else { all }
+            },
+            { part => if part.all({ reply => redirect_in(reply) is .Some(_) }) { first_error(part) } else { .None } },
+        )?
+        let again: Vec<u64> = [left[i] for i in 0..left.len() if redirect_in(part[i]) is .Some(_)]
+        let is_first = replies.is_empty()
+        let count = left.len()
+        for i in 0..count { if !is_first { replies[left[i]] = part[i].clone() } }
+        if is_first { replies = part }
+        // If none got through, the cluster has had its time.
+        if again.is_empty() || again.len() == count { break }
+        left = again
+    }
+    replies
+}
+
+priv fn redirect_in(reply: Result<redis.Value, redis.ServerError>) -> Option<Redirect> {
+    match reply { .Err(e) => redirect_of(e), .Ok(_) => .None }
+}
+
+/// The replies without those to the `ASKING` before each command.
+priv fn every_second(move all: Result<Vec<Result<redis.Value, redis.ServerError>>, redis.Error>) -> Result<Vec<Result<redis.Value, redis.ServerError>>, redis.Error> {
+    match move all {
+        .Ok(replies) => .Ok([replies[i].clone() for i in 0..replies.len() if i % 2 == 1]),
+        .Err(e) => .Err(e),
+    }
 }
 
 priv fn first_error(replies: [Result<redis.Value, redis.ServerError>]) -> Option<redis.ServerError> {

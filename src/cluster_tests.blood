@@ -26,3 +26,143 @@ test "node addresses split at the last colon" {
     assert split_node(":7000")? == ("", 7000u16)
     assert (try split_node("example.com")).is_err()
 }
+
+/// A slot on its way from one node to another, as resharding leaves it for a
+/// while.
+priv struct Moving {
+    priv connection: Connection
+    priv slot: u64
+    priv source: str
+    priv target: str
+}
+
+/// Starts to move the slot of `key` to another primary.
+priv fn start_moving(connection: Connection, key: str) -> Moving needs { Redis } fails { Error } {
+    let source = node_in(parse_slots(Redis.run(connection, key, command("CLUSTER SLOTS"))?, ""), key)
+    let others = [node.clone() for node in Redis.primaries(connection)? if node != source]
+    let moving = Moving { connection, slot: key_slot(key), source: source.clone(), target: others[0].clone() }
+    let _ = Redis.run_on(connection, moving.target, command("CLUSTER SETSLOT ${moving.slot} IMPORTING ${node_id(moving, source)?}"))?
+    let _ = Redis.run_on(connection, source, command("CLUSTER SETSLOT ${moving.slot} MIGRATING ${node_id(moving, moving.target)?}"))?
+    moving
+}
+
+priv fn node_id(moving: Moving, node: str) -> str needs { Redis } fails { Error } {
+    reply_text(Redis.run_on(moving.connection, node, command("CLUSTER MYID"))?) ?? ""
+}
+
+priv fn move_keys(moving: Moving, keys: [str]) needs { Redis } fails { Error } {
+    let (host, port) = split_node(moving.target)?
+    let migrate = command("MIGRATE $host $port _ 0 5000 KEYS")
+    migrate[3] = .Str("")
+    for key in keys { migrate.push(.Str(key.clone())) }
+    let _ = Redis.run_on(moving.connection, moving.source, migrate)?
+}
+
+/// Moves the keys that are left, and hands the slot over.
+priv fn finish_moving(moving: Moving) needs { Redis } fails { Error } {
+    while true {
+        let keys = reply_texts(Redis.run_on(moving.connection, moving.source, command("CLUSTER GETKEYSINSLOT ${moving.slot} 100"))?)
+        if keys.is_empty() { break }
+        move_keys(moving, keys)?
+    }
+    let id = node_id(moving, moving.target)?
+    let nodes = [moving.target.clone(), moving.source.clone()]
+    for node in nodes { let _ = Redis.run_on(moving.connection, node, command("CLUSTER SETSLOT ${moving.slot} NODE $id"))? }
+}
+
+/// Leaves the cluster as it was.
+priv fn move_back(moving: Moving) needs { Redis } fails { Error } {
+    let back = Moving { source: moving.target.clone(), target: moving.source.clone(), ..moving.clone() }
+    let _ = Redis.run_on(back.connection, back.target, command("CLUSTER SETSLOT ${back.slot} IMPORTING ${node_id(back, back.source)?}"))?
+    let _ = Redis.run_on(back.connection, back.source, command("CLUSTER SETSLOT ${back.slot} MIGRATING ${node_id(back, back.target)?}"))?
+    finish_moving(back)?
+}
+
+/// Whether the tests run against a cluster.
+priv fn has_cluster() -> bool needs { std.sys.Env } { std.sys.Env.var("REDIS_CLUSTER") is .Some(_) }
+
+test "commands sent together run once each while their slot is being moved" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        if !has_cluster() { return }
+        let connection = Redis.open(test_connection())?
+        defer Redis.close(connection)
+        let tag = "{${test_name()?}}"
+        let _ = Redis.run_all(connection, tag, [command("SET $tag:a 10"), command("SET $tag:b 20")], false)?
+        let moving = start_moving(connection, tag)?
+        move_keys(moving, ["$tag:b"])?
+        let all = [command("INCR $tag:a"), command("INCR $tag:b"), command("INCR $tag:c"), command("INCR $tag:a")]
+        assert Redis.run_all(connection, tag, all, false)? == [.Ok(.Int(11)), .Ok(.Int(21)), .Ok(.Int(1)), .Ok(.Int(12))]
+        finish_moving(moving)?
+        assert Redis.run_all(connection, tag, all, false)? == [.Ok(.Int(13)), .Ok(.Int(22)), .Ok(.Int(2)), .Ok(.Int(14))]
+        let _ = Redis.run(connection, tag, command("DEL $tag:a $tag:b $tag:c"))?
+        move_back(moving)?
+    }
+}
+
+test "a command waits for a cluster that is moving its keys, but not for ever" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        if !has_cluster() { return }
+        let connection = Redis.open(test_connection())?
+        defer Redis.close(connection)
+        let hasty = Redis.open(ConnectionOptions { response_timeout_ms: 300, ..test_connection() })?
+        defer Redis.close(hasty)
+        let tag = "{${test_name()?}}"
+        let _ = Redis.run(connection, tag, command("SET $tag:a 1"))?
+        let moving = start_moving(connection, tag)?
+        // One of the keys is still here and the other one is not.
+        let both = command("MSET $tag:a 5 $tag:b 6")
+        assert (try Redis.run(hasty, tag, both)) is .Err(.Redis(.Server(_)))
+        scope {
+            let waiting: std.tasks.Task<redis.Value, Error> = fork { Redis.run(connection, tag, both)? }
+            let _ = pause(2_500)
+            let finished = try finish_moving(moving)
+            let reply = waiting.join()
+            finished?
+            assert reply_text(reply?) == .Some("OK")
+        }
+        assert Redis.run(connection, tag, command("MGET $tag:a $tag:b"))? == .Array([.Bulk(std.bytes.of_str("5")), .Bulk(std.bytes.of_str("6"))])
+        let _ = Redis.run(connection, tag, command("DEL $tag:a $tag:b"))?
+        move_back(moving)?
+    }
+}
+
+test "a worker processes each job once although its queue moves to another node" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+        if !has_cluster() { return }
+        let prefix = "{${test_name()?}}"
+        let queue = Queue.open("moving", connection: test_connection(), prefix: prefix.clone())?
+        defer destroy(queue)
+        let worker = Worker.open("moving", connection: test_connection(), prefix: prefix, concurrency: 10, error_delay_ms: 50, lock_ms: 6_000)?
+        defer worker.close()
+        let count: u64 = 2_000
+        let _ = queue.add_bulk([BulkJob { name: "n", data: json(i), options: JobOptions { attempts: 2 } } for i in 0..count])?
+        let seen = std.sync.Mutex.new<Vec<u64>>([])
+        let done = std.sync.Atomic.new(0u64)
+        let moved: Result<Moving, Error> = scope {
+            let reshard: std.tasks.Task<Moving, Error> = fork {
+                while done.load(.SeqCst) < 300 { let _ = pause(1) }
+                let moving = start_moving(queue.connection, queue.keys.key("active"))?
+                // Longer than a command follows redirects.
+                let _ = pause(2_000)
+                finish_moving(moving)?
+                moving
+            }
+            // One in ten fails at first, and goes back to the queue.
+            let _ = run_until(worker, count + count / 10) { mut job, _ =>
+                let i = job.data.as_u64() ?? 999_999
+                if i % 10 == 0 && job.attempts_made == 0 { return .Err(.Failed("once")) }
+                seen.with { mut seen => seen.push(i) }
+                let _ = done.fetch_add(1, .SeqCst)
+                .Ok(.Null)
+            }
+            reshard.join()
+        }
+        let numbers = std.sync.Mutex.into_inner(move seen)
+        numbers.sort()
+        assert numbers == [i for i in 0..count]
+        let moving = moved?
+        assert queue.counts()? == JobCounts { completed: count }
+        queue.obliterate(force: true)?
+        move_back(moving)?
+    }
+}
