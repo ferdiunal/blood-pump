@@ -39,7 +39,7 @@ priv fn hash_of(queue: Queue, id: str) -> Map<str, str> needs { Redis } fails { 
 priv struct Email { to: str, retries: u64 }
 
 test "an added job reads back as it was written" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let added = queue.add("email", Email { to: "ann", retries: 2 }, attempts: 3, backoff: .Exponential(500), remove_on_fail: .KeepLast(5))?
@@ -58,7 +58,7 @@ test "an added job reads back as it was written" {
 }
 
 test "options decide where a job waits" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let _ = queue.add("plain", 1u64)?
@@ -76,7 +76,7 @@ test "options decide where a job waits" {
 }
 
 test "queue defaults fill options a job leaves unset" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let queue = test_queue(JobOptions { attempts: 4, backoff: .Fixed(100) })?
         defer destroy(queue)
         let first = queue.add("a", 0u64)?
@@ -86,7 +86,7 @@ test "queue defaults fill options a job leaves unset" {
 }
 
 test "invalid jobs never reach Redis" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         assert (try queue.add("a", "long text", size_limit: 5)) is .Err(.InvalidConfig(_))
@@ -100,7 +100,7 @@ test "invalid jobs never reach Redis" {
 }
 
 test "a repeated job id adds nothing" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         assert queue.add("a", 1u64, job_id: "same")?.id == "same"
@@ -112,7 +112,7 @@ test "a repeated job id adds nothing" {
 }
 
 test "deduplication drops jobs until it is lifted" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let first = queue.add("a", 1u64, deduplication: .{ id: "d" })?
@@ -129,7 +129,7 @@ test "deduplication drops jobs until it is lifted" {
 }
 
 test "bulk jobs keep their order and options" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let jobs = queue.add_bulk([
@@ -146,7 +146,7 @@ test "bulk jobs keep their order and options" {
 }
 
 test "listing follows the range and order" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         for i in 1..6u64 { let _ = queue.add("n", i)? }
@@ -163,7 +163,7 @@ test "listing follows the range and order" {
 }
 
 test "delayed jobs can be promoted, moved and reprioritised" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let late = queue.add("late", 0u64, delay_ms: 60_000)?
@@ -183,7 +183,7 @@ test "delayed jobs can be promoted, moved and reprioritised" {
 }
 
 test "progress, data and logs can be changed from outside" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let job = queue.add("a", 1u64)?
@@ -209,7 +209,7 @@ test "progress, data and logs can be changed from outside" {
 }
 
 test "jobs can be removed one by one, cleaned or drained" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         for i in 0..6u64 { let _ = queue.add("n", i)? }
@@ -227,7 +227,7 @@ test "jobs can be removed one by one, cleaned or drained" {
 }
 
 test "queue-wide limits are stored and cleared" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         assert queue.version()? == LIBRARY_VERSION
@@ -247,7 +247,7 @@ test "queue-wide limits are stored and cleared" {
 }
 
 test "counts export in the Prometheus format" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let _ = queue.add("a", 0u64)?
@@ -259,7 +259,7 @@ test "counts export in the Prometheus format" {
 }
 
 test "obliterating leaves nothing behind" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         for i in 0..20u64 { let _ = queue.add("n", i)? }
         queue.obliterate(batch: 3)?
@@ -271,7 +271,7 @@ test "obliterating leaves nothing behind" {
 }
 
 test "finished jobs can be queued again all at once" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue)?
@@ -294,7 +294,7 @@ test "finished jobs can be queued again all at once" {
 }
 
 test "a job is removed with its children, unless one is being processed" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let single = queue.add("s", 0u64)?
@@ -317,7 +317,7 @@ test "a job is removed with its children, unless one is being processed" {
 }
 
 test "a job can go without the queue's default" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let queue = test_queue(delay_ms: 60_000, attempts: 3)?
         defer destroy(queue)
         let late = queue.add("late", 0u64)?

@@ -9,7 +9,7 @@ priv const ECHO: str = "if ARGV[1] == 'bad' then return redis.error_reply('ERR b
 priv const SLOW_ECHO: str = "local sum = 0 for i = 1, 30000000 do sum = sum + i end return ARGV[1]"
 
 /// Loads a script and returns the call that passes `text` to it.
-priv fn call_of(pools: Pools, connection: Connection, key: str, source: str, text: str) -> Vec<redis.Arg> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+priv fn call_of(pools: Pools, connection: Connection, key: str, source: str, text: str) -> Vec<redis.Arg> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
     let sha = reply_text(pool_run(pools, connection, key, [.Str("SCRIPT"), .Str("LOAD"), text_arg(source)])?) ?? ""
     [.Str("EVALSHA"), .Str(sha), .Uint(1), text_arg(key), text_arg(text)]
 }
@@ -41,7 +41,7 @@ priv fn until_waiting(pools: Pools, connection: Connection, count: u64) needs { 
 }
 
 test "scripts that go together each get their own reply" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let pools = pools_new()
         defer pools_close(move pools)
         let connection = pool_open(pools, ConnectionOptions { max_connections: 1, ..test_connection() })?
@@ -71,7 +71,7 @@ test "scripts that go together each get their own reply" {
 }
 
 test "only scripts for the same node are taken along, and not too many" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let pools = pools_new()
         defer pools_close(move pools)
         let connection = pool_open(pools, ConnectionOptions { max_connections: 1, ..test_connection() })?
@@ -103,7 +103,7 @@ test "only scripts for the same node are taken along, and not too many" {
 }
 
 test "a task cancelled while it waits leaves the queue" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let pools = pools_new()
         defer pools_close(move pools)
         let connection = pool_open(pools, ConnectionOptions { max_connections: 1, ..test_connection() })?
@@ -121,7 +121,7 @@ test "a task cancelled while it waits leaves the queue" {
 }
 
 test "cancelling the task that goes does not fail those it took along" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let pools = pools_new()
         defer pools_close(move pools)
         // Only without a time limit does cancelling end a wait for a reply.
@@ -147,7 +147,7 @@ test "cancelling the task that goes does not fail those it took along" {
 }
 
 test "a reply that takes too long fails all that went together, and only those" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let pools = pools_new()
         defer pools_close(move pools)
         let connection = pool_open(pools, ConnectionOptions { max_connections: 1, response_timeout_ms: 50, ..test_connection() })?
@@ -167,7 +167,7 @@ test "a reply that takes too long fails all that went together, and only those" 
 }
 
 test "closing a pool fails the tasks that wait" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let pools = pools_new()
         defer pools_close(move pools)
         let connection = pool_open(pools, ConnectionOptions { max_connections: 1, ..test_connection() })?
@@ -183,7 +183,7 @@ test "closing a pool fails the tasks that wait" {
 }
 
 test "scripts reach the right node when the slots have moved" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
         let pools = pools_new()
         defer pools_close(move pools)
         let connection = pool_open(pools, ConnectionOptions { max_connections: 1, ..test_connection() })?

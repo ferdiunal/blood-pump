@@ -2,7 +2,7 @@
 
 # blood-pump
 
-A job queue on Redis for [Blood](https://github.com/anomalyco/blood) 0.0.25, written entirely in Blood. It speaks the same protocol as [BullMQ](https://bullmq.io): it runs BullMQ's own Lua scripts on the same keys, so Blood and Node.js programs can add, process and watch each other's jobs.
+A job queue on Redis for [Blood](https://github.com/anomalyco/blood) 0.0.30, written entirely in Blood. It speaks the same protocol as [BullMQ](https://bullmq.io): it runs BullMQ's own Lua scripts on the same keys, so Blood and Node.js programs can add, process and watch each other's jobs.
 
 - **Queues:** delays, priorities, LIFO, retries with backoff, deduplication, bulk adds, automatic removal, global concurrency and rate limits, metrics (also for Prometheus)
 - **Workers:** concurrency, lock renewal, recovery of stalled jobs, rate limiting, cancellation, pausing, graceful stop, processing by hand
@@ -19,31 +19,51 @@ It also has groups, batches, a time limit for jobs, and return values that survi
 Add it to your `package.blood` as a Git dependency, with the full commit SHA you want, and run `blood pkg lock`:
 
 ```blood
+ffi: Ffi {}
 deps: [
     Dep {
         name: "bullmq"
         source: .Git { url: "https://github.com/ferdiunal/blood-pump.git", rev: "SHA" }
         caps: [.Clock, .Fs, .Net, .Random, .Env, .Scheduler, .Stdio]
+        allow_ffi: true
     }
+    Dep { name: "tls", source: .Blood, caps: [.Fs] }
 ]
 grants: [
-    Grant { via: ["bullmq", "redis"], caps: [.Clock, .Fs, .Net, .Random] }
-    Grant { via: ["bullmq", "redis", "tls.io"], caps: [.Fs, .Net] }
-    Grant { via: ["bullmq", "schedule"], caps: [.Clock] }
-    Grant { via: ["bullmq", "time"], caps: [.Fs] }
-    Grant { via: ["bullmq", "tls"], caps: [.Fs] }
+    Grant { source: .Blood, via: ["bullmq", "redis"], caps: [.Clock, .Fs, .Net, .Random] }
+    Grant { source: .Blood, via: ["bullmq", "redis", "tls.io"], caps: [.Fs, .Net] }
+    Grant { source: .Blood, via: ["bullmq", "schedule"], caps: [.Clock] }
+    Grant { source: .Blood, via: ["bullmq", "time"], caps: [.Fs] }
 ]
 ```
 
-Everything needs the `bullmq.Redis` service. Provide it once in `main`:
+`ffi` and `allow_ffi` are there because the library handles its sockets through `std.os.Libc`. It compiles no C code of its own.
+
+Everything needs the `bullmq.Redis` service. Provide it once in `main`, after a layer for TLS:
 
 ```blood
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, bullmq.Redis.Live } {
         ...
     }
 }
 ```
+
+`tls.Disabled` is for plain `redis://`: with it, a `rediss://` connection fails with `Error.Disabled`. For TLS, add the AWS-LC package to `deps`:
+
+```blood
+Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
+```
+
+and provide it in place of `tls.Disabled`:
+
+```blood
+provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live, bullmq.Redis.Live } {
+    ...
+}
+```
+
+Blood also has `tls.Unaudited`, which the tests here use: it is not for production, and `tls.awslc` is.
 
 Add jobs:
 
@@ -203,6 +223,8 @@ These environment variables change where it looks and listens:
 | `BULLMQ_PREFIX` | the prefix of the queues | `bull` |
 | `DASHBOARD_PORT` | the port to listen on | `3000` |
 
+It is built without TLS. For a `rediss://` server, which `REDIS_CA` is for, add `tls.awslc` to [`dashboard/package.blood`](dashboard/package.blood) and provide it in [`dashboard.blood`](dashboard/src/dashboard.blood) instead of `tls.Disabled`, [as above](#use).
+
 The dashboard only looks: it cannot change jobs or queues. It has no login, so it only answers on the machine it runs on. To see it from elsewhere, forward the port with `ssh -L 3000:localhost:3000 your-server`.
 
 ## How a worker spends its time
@@ -229,7 +251,7 @@ How many jobs a second one worker gets through, next to BullMQ 6.9 on Node.js 22
 | Jobs of 10 ms, concurrency 200 | 18,500 | 16,300 | 16,600 | 12,800 |
 | Adding in bulk, 1,000 jobs a call | 61,000 | 43,000 | 57,500 | 40,400 |
 
-These are medians of 3 to 7 runs, taken in turns, on a cloud machine with 8 cores of its own (Intel Xeon, 16 threads) that also ran Redis 7.0 and nothing else. For the two columns on the right, a proxy held back every byte so that a `PING` took 1 ms. A difference of less than 5% says little.
+These are medians of 3 to 7 runs, taken in turns, with Blood 0.0.25 on a cloud machine with 8 cores of its own (Intel Xeon, 16 threads) that also ran Redis 7.0 and nothing else. For the two columns on the right, a proxy held back every byte so that a `PING` took 1 ms. A difference of less than 5% says little.
 
 - **From a concurrency of 10 on, a Redis next door is the limit.** It runs one script at a time, and BullMQ's scripts take it about 28 microseconds a job here. This library keeps it busy 96 to 100% of the time, Node.js 93 to 100%.
 - **The worker itself** needs about 9 microseconds of CPU time a job, Node.js about 29.
@@ -250,19 +272,21 @@ node benchmark.mjs 60000 10
 
 - **At least once:** a job whose worker dies, or cannot renew its lock, runs again. Make processors safe to repeat.
 - **Clusters:** all keys of a queue must be on one node. Use a prefix with a hash tag, such as `prefix: "{bull}"`, for queues, workers, flows and events alike.
-- **TLS:** version 1.3 only and without client certificates, which Blood's TLS package does not have. Blood's TLS has not been audited. Stopping an idle worker takes up to a second over TLS. A worker has no connection of its own over TLS: there, two slots take turns at ending quick jobs, each on a connection of the pool.
+- **TLS:** version 1.3 only and without client certificates, which Blood's Redis package does not offer. Which TLS runs is [your choice of layer](#use). Stopping an idle worker takes up to a second over TLS. A worker has no connection of its own over TLS: there, two slots take turns at ending quick jobs, each on a connection of the pool.
 - **Sentinel** is not supported.
 - **Lost connections:** a worker waits for Redis and goes on. Elsewhere, a command on a connection that broke fails, and the caller decides whether to repeat it. A connection left alone for 5 seconds is tested before use.
 - **Cron time zones** are read from the system's time zone database, which small container images may lack. UTC, the default, needs none.
 
 ## Develop
 
-The tests need a Redis server on localhost, at `REDIS_URL`, or a cluster with a node at `REDIS_CLUSTER`. They create queues with the prefix `{test}` and delete them again.
+`tools/test.sh` checks and tests everything against a Redis server that it starts in Docker and removes again:
 
 ```sh
-blood check
-blood test
+tools/test.sh
+REDIS_IMAGE=redis:7.2-alpine tools/test.sh
 ```
+
+Without Docker, or to test a cluster, run `blood check` and `blood test` yourself. The tests then need a Redis server on localhost, at `REDIS_URL`, or a cluster with a node at `REDIS_CLUSTER`. They create queues with the prefix `{test}` and delete them again. Some of them count milliseconds, so set `BLOOD_JOBS=1`, as the script does, if they fail when run side by side.
 
 `lua/` holds BullMQ's scripts, unchanged, and five of our own: `groups`, `takeBatch`, `saveReturnValue`, `countFinished` and `heldJobs`. After changing them, run `blood run tools/embed_lua.blood` to update `src/lua.blood`. The dashboard's page is in `dashboard/web`; after changing it, run `blood run tools/embed_page.blood`.
 

@@ -3,8 +3,10 @@
 Package {
     name: "examples"
     src: "src"
+    ffi: Ffi {}
     caps: [.Clock, .Fs, .Net, .Random, .Env, .Process, .Scheduler, .Stdio]
     deps: [
-        Dep { name: "bullmq", source: .Path { path: ".." }, caps: [.Clock, .Fs, .Net, .Random, .Env, .Scheduler, .Stdio] }
+        Dep { name: "bullmq", source: .Path { path: ".." }, caps: [.Clock, .Fs, .Net, .Random, .Env, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }

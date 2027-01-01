@@ -34,7 +34,7 @@ priv fn labels(mut events: QueueEvents) -> Vec<str> needs { Redis, std.tasks.Tas
 }
 
 test "events tell the story of a job" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let events = test_events(queue)?
@@ -62,7 +62,7 @@ test "events tell the story of a job" {
 }
 
 test "events cover failures, delays, duplicates and removal" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let events = test_events(queue)?
@@ -85,7 +85,7 @@ test "events cover failures, delays, duplicates and removal" {
 }
 
 test "a listener can wait, give up and continue where another stopped" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let first = test_events(queue)?
@@ -108,7 +108,7 @@ test "a listener can wait, give up and continue where another stopped" {
 }
 
 test "a listener wakes up as things happen, even after losing its connection" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let events = test_events(queue)?
@@ -130,7 +130,7 @@ test "a listener wakes up as things happen, even after losing its connection" {
 }
 
 test "cancelling the task around a listener ends its wait" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let events = test_events(queue)?
@@ -150,7 +150,7 @@ test "cancelling the task around a listener ends its wait" {
 }
 
 test "finished jobs are counted per period, from where the last count ended" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let started = now_ms()
@@ -194,7 +194,7 @@ test "finished jobs are counted per period, from where the last count ended" {
 }
 
 test "counting tells from when on it is complete" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let meta = queue.keys.key("meta")

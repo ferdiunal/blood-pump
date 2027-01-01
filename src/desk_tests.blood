@@ -29,7 +29,7 @@ priv fn ended_count(step: Step) -> Option<u64> {
 priv fn is_start(step: Step) -> bool { step is .Start(_) }
 
 test "quick jobs share two round trips, and slow ones do not wait" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue)?
@@ -59,7 +59,7 @@ test "quick jobs share two round trips, and slow ones do not wait" {
 }
 
 test "a round trip takes as many jobs as fit, and a full one does not wait" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue)?
@@ -73,7 +73,7 @@ test "a round trip takes as many jobs as fit, and a full one does not wait" {
 }
 
 test "a slot that starts a job leaves the rest to one that is awake" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue)?
@@ -103,7 +103,7 @@ test "a slot that starts a job leaves the rest to one that is awake" {
 }
 
 test "a slot that holds all quick jobs shares them with the one it called" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue)?
@@ -123,7 +123,7 @@ test "a slot that holds all quick jobs shares them with the one it called" {
 }
 
 test "jobs that take long get a slot each when they come back" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue)?
@@ -143,7 +143,7 @@ test "jobs that take long get a slot each when they come back" {
 }
 
 test "many quick jobs are each processed once" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue, concurrency: 10)?
@@ -164,7 +164,7 @@ test "many quick jobs are each processed once" {
 }
 
 test "a job that takes long does not hold up the quick ones behind it" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue, concurrency: 5)?
@@ -192,7 +192,7 @@ test "a job that takes long does not hold up the quick ones behind it" {
 }
 
 test "a job taken along by a reply that got lost is found again" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue)?
@@ -229,7 +229,7 @@ test "a job taken along by a reply that got lost is found again" {
 }
 
 test "jobs taken by a request that failed start once Redis answers again" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue)?
@@ -275,7 +275,7 @@ priv fn received_ids(step: Step) -> Option<Vec<str>> {
 }
 
 test "on a line, one slot sends what ends jobs and reads the replies later" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue)?
@@ -309,7 +309,7 @@ test "on a line, one slot sends what ends jobs and reads the replies later" {
 }
 
 test "on a line, processed jobs leave at once, however many are under way" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue)?
@@ -325,7 +325,7 @@ test "on a line, processed jobs leave at once, however many are under way" {
 }
 
 test "jobs whose replies have not come yet join the flight behind them" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue)?
@@ -359,7 +359,7 @@ test "jobs whose replies have not come yet join the flight behind them" {
 }
 
 test "on a line, a slot sends half of a batch and goes on with the rest" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue)?
@@ -379,7 +379,7 @@ test "on a line, a slot sends half of a batch and goes on with the rest" {
 }
 
 test "on a line, another slot looks now and then that the one at work gets on" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue)?
@@ -428,7 +428,7 @@ priv fn cut_named(queue: Queue, name: str) -> u64 needs { Redis } {
 priv fn line_of(worker: Worker) -> Option<Line> { worker.desk.with({ mut desk => desk.line }) }
 
 test "a worker whose connections are cut ends every job, and processes each once" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let name = "cut-${queue.name}"
@@ -483,7 +483,7 @@ test "a worker whose connections are cut ends every job, and processes each once
 }
 
 test "a command that Redis turns away on a line goes again on the pool" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue)?
@@ -517,7 +517,7 @@ test "a command that Redis turns away on a line goes again on the pool" {
 }
 
 test "a job goes back to the queue although the connections break just then" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let name = "back-${queue.name}"
@@ -548,7 +548,7 @@ test "a job goes back to the queue although the connections break just then" {
 }
 
 test "whether a job was ended is asked again when the connection breaks" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let name = "asked-${queue.name}"

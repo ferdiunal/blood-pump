@@ -26,7 +26,7 @@ test "wildcards in a prefix stand for themselves" {
 }
 
 test "queues are found by their metadata" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let other = test_queue()?
@@ -43,7 +43,7 @@ test "queues are found by their metadata" {
 }
 
 test "looking at a queue leaves no trace" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let name = test_name()?
         let queue = Queue.open(name, connection: test_connection(), prefix: TEST_PREFIX, skip_meta_update: true)?
         defer queue.close()
@@ -53,7 +53,7 @@ test "looking at a queue leaves no trace" {
 }
 
 test "the nodes say how they are" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let connection = Redis.open(test_connection())?
         let nodes = redis_nodes(connection)?
         assert nodes.len() == Redis.primaries(connection)?.len()
@@ -65,7 +65,7 @@ test "the nodes say how they are" {
 }
 
 test "connected workers and listeners are listed per queue" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue, name: "alpha")?
@@ -86,7 +86,7 @@ test "connected workers and listeners are listed per queue" {
 }
 
 test "recent events come newest first and continue after an id" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         for i in 0..3u64 { let _ = queue.add("job $i", i)? }

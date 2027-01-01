@@ -44,7 +44,7 @@ priv fn open_error(queue: str, options: WorkerOptions = WorkerOptions {}) -> str
 }
 
 test "a processor's result becomes the return value" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue, name: "w1")?
@@ -60,7 +60,7 @@ test "a processor's result becomes the return value" {
 }
 
 test "failed jobs are retried while attempts remain" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue)?
@@ -77,7 +77,7 @@ test "failed jobs are retried while attempts remain" {
 }
 
 test "the last failure is final" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue)?
@@ -93,7 +93,7 @@ test "the last failure is final" {
 }
 
 test "unrecoverable and discarded jobs are not retried" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue(JobOptions { attempts: 5 })?
         defer destroy(queue)
         let worker = test_worker(queue)?
@@ -112,7 +112,7 @@ test "unrecoverable and discarded jobs are not retried" {
 }
 
 test "custom backoff can delay or give up" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue(JobOptions { attempts: 5, backoff: .Custom { name: "mine", delay_ms: 7 } })?
         defer destroy(queue)
         let worker = test_worker(queue)?
@@ -143,7 +143,7 @@ test "exponential backoff doubles and stays bounded" {
 }
 
 test "jobs run in parallel up to the concurrency" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue, concurrency: 5)?
@@ -164,7 +164,7 @@ test "jobs run in parallel up to the concurrency" {
 }
 
 test "progress reaches the worker's listeners and Redis" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue)?
@@ -182,7 +182,7 @@ test "progress reaches the worker's listeners and Redis" {
 }
 
 test "a job can put itself off or go back to waiting" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue)?
@@ -211,7 +211,7 @@ test "a job can put itself off or go back to waiting" {
 }
 
 test "a rate limited job waits without losing an attempt" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue)?
@@ -229,7 +229,7 @@ test "a rate limited job waits without losing an attempt" {
 }
 
 test "the limiter spreads jobs over time" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue, limiter: RateLimit { max: 2, duration_ms: 150 })?
@@ -242,7 +242,7 @@ test "the limiter spreads jobs over time" {
 }
 
 test "removal settings apply to finished jobs" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue, remove_on_complete: .KeepLast(1), remove_on_fail: .Immediate, metrics_points: METRICS_TWO_WEEKS)?
@@ -257,7 +257,7 @@ test "removal settings apply to finished jobs" {
 }
 
 test "pausing holds jobs back until resumed" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue)?
@@ -280,7 +280,7 @@ test "pausing holds jobs back until resumed" {
 }
 
 test "stopping an idle worker takes no time" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue, drain_delay_ms: 60_000)?
@@ -300,7 +300,7 @@ test "stopping an idle worker takes no time" {
 }
 
 test "stopping waits for running jobs, but not beyond the timeout" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let patient = test_worker(queue)?
@@ -341,7 +341,7 @@ test "stopping waits for running jobs, but not beyond the timeout" {
 }
 
 test "a cancelled job sees it and decides how to end" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue)?
@@ -366,7 +366,7 @@ test "a cancelled job sees it and decides how to end" {
 }
 
 test "locks are renewed while a job runs" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue, lock_ms: 200, stalled_interval_ms: 60)?
@@ -389,7 +389,7 @@ priv fn abandon_job(queue: Queue) needs { std.sys.Env, std.sys.Random, std.sys.C
 }
 
 test "a job whose worker died starts over" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let _ = queue.add("a", 0u64)?
@@ -403,7 +403,7 @@ test "a job whose worker died starts over" {
 }
 
 test "jobs can be taken and finished by hand" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue, drain_delay_ms: 50)?
@@ -424,7 +424,7 @@ test "jobs can be taken and finished by hand" {
 }
 
 test "a job taken by hand can be ended elsewhere by its lock token" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue, drain_delay_ms: 50)?
@@ -463,7 +463,7 @@ test "a job taken by hand can be ended elsewhere by its lock token" {
 }
 
 test "concurrency can grow while running" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue)?
@@ -489,7 +489,7 @@ test "concurrency can grow while running" {
 }
 
 test "workers show up on the queue and survive a lost connection" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue, name: "alpha")?
@@ -510,7 +510,7 @@ test "workers show up on the queue and survive a lost connection" {
 }
 
 test "unread events are dropped oldest first" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue, event_buffer: 2)?
@@ -522,7 +522,7 @@ test "unread events are dropped oldest first" {
 }
 
 test "bad worker options are refused" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         assert open_error("q", concurrency: 0).contains("concurrency")
         assert open_error("q", stalled_interval_ms: 0).contains("stalled_interval_ms")
         assert open_error("a:b") != "none"
@@ -530,7 +530,7 @@ test "bad worker options are refused" {
 }
 
 test "a retry continues from the last saved return value" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let _ = queue.add("steps", 0u64, attempts: 3)?
@@ -553,7 +553,7 @@ test "a retry continues from the last saved return value" {
 }
 
 test "only the worker that holds a job may save its return value" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let _ = queue.add("a", 0u64)?
@@ -572,7 +572,7 @@ test "only the worker that holds a job may save its return value" {
 }
 
 test "jobs that take too long are cut short" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         for name in ["sleeps", "polls", "waits", "quick", "patient"] { let _ = queue.add(name, 0u64)? }
@@ -615,7 +615,7 @@ priv fn next_failure(worker: Worker) -> Option<bool> {
 }
 
 test "a job that keeps stalling fails" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let _ = queue.add("a", 0u64, attempts: 5)?
@@ -649,7 +649,7 @@ test "a job that keeps stalling fails" {
 }
 
 test "a job that started too often fails without running" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let _ = queue.add("a", 0u64, attempts: 5)?
@@ -669,7 +669,7 @@ test "a job that started too often fails without running" {
 }
 
 test "the limit on starts also ends the retries" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let _ = queue.add("a", 0u64, attempts: 5)?
@@ -682,7 +682,7 @@ test "the limit on starts also ends the retries" {
 }
 
 test "without renewal a lock runs out, and without the check nobody takes the job back" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let _ = queue.add("a", 0u64)?

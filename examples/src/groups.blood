@@ -2,7 +2,7 @@
 namespace examples.groups
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, bullmq.Redis.Live } {
         try {
             take_turns()?
             take_batches()?

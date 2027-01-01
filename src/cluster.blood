@@ -62,7 +62,7 @@ priv fn parse_slots(reply: redis.Value, asked: str) -> Vec<SlotRange> {
 }
 
 /// Asks the known nodes in turn where every slot lives.
-priv fn cluster_refresh(pools: Pools, connection: Connection) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+priv fn cluster_refresh(pools: Pools, connection: Connection) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
     let failure: Error = .ConnectionClosed
     for node in cluster_candidates(pools, connection)? {
         let (host, _) = split_node(node)?

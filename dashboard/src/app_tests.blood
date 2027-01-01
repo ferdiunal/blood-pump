@@ -48,7 +48,7 @@ priv fn ask<T: std.Json>(watch: Watch, path: str, parameters: [(str, str)] = [])
 }
 
 test "the page and its files are served" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, bullmq.Redis.Live } {
         let watch = Watch.new(bullmq.Redis.open(connection_options())?, "{test}")
         defer watch.close()
         for (path, kind) in [("/", "text/html"), ("/page.css", "text/css"), ("/page.js", "text/javascript")] {
@@ -64,7 +64,7 @@ test "the page and its files are served" {
 test "only this machine's own names are answered" {
     for host in ["localhost", "localhost:3000", "127.0.0.1:3000", "[::1]:3000"] { assert is_for_this_machine(host) }
     for host in ["", "example.com", "localhost.example.com:3000", "[::1", "192.168.0.7:3000"] { assert !is_for_this_machine(host) }
-    provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, bullmq.Redis.Live } {
         let watch = Watch.new(bullmq.Redis.open(connection_options())?, "{test}")
         defer watch.close()
         for path in ["/api/overview", "/api/live?watch=overview"] {
@@ -74,7 +74,7 @@ test "only this machine's own names are answered" {
 }
 
 test "the overview counts the jobs of every queue without touching them" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, bullmq.Redis.Live } {
         let connection = bullmq.Redis.open(connection_options())?
         let queue = test_queue(connection)?
         defer queue.obliterate(force: true) ?? ()
@@ -94,7 +94,7 @@ test "the overview counts the jobs of every queue without touching them" {
 }
 
 test "the history of a queue begins before anyone looked at it" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, bullmq.Redis.Live } {
         let connection = bullmq.Redis.open(connection_options())?
         let queue = test_queue(connection)?
         defer queue.obliterate(force: true) ?? ()
@@ -124,7 +124,7 @@ test "the history of a queue begins before anyone looked at it" {
 }
 
 test "groups come with their limits, the longest first" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, bullmq.Redis.Live } {
         let connection = bullmq.Redis.open(connection_options())?
         let queue = test_queue(connection)?
         defer queue.obliterate(force: true) ?? ()
@@ -145,7 +145,7 @@ test "groups come with their limits, the longest first" {
 }
 
 test "running jobs show their progress and what they have saved" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, bullmq.Redis.Live } {
         let connection = bullmq.Redis.open(connection_options())?
         let queue = test_queue(connection)?
         defer queue.obliterate(force: true) ?? ()
@@ -170,7 +170,7 @@ test "running jobs show their progress and what they have saved" {
 }
 
 test "jobs come page by page" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, bullmq.Redis.Live } {
         let connection = bullmq.Redis.open(connection_options())?
         let queue = test_queue(connection)?
         defer queue.obliterate(force: true) ?? ()
@@ -185,7 +185,7 @@ test "jobs come page by page" {
 }
 
 test "mistakes and an unreachable server get an answer" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, bullmq.Redis.Live } {
         let connection = bullmq.Redis.open(connection_options())?
         let watch = test_watch(connection)
         defer watch.close()
@@ -207,7 +207,7 @@ test "mistakes and an unreachable server get an answer" {
 }
 
 test "whoever watches is told at once" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, bullmq.Redis.Live } {
         let connection = bullmq.Redis.open(connection_options())?
         let queue = test_queue(connection)?
         defer queue.obliterate(force: true) ?? ()

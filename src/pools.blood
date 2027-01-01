@@ -50,7 +50,7 @@ priv fn pools_new() -> Pools {
     Pools { state: std.sync.Shared.new_mutex<PoolsState>(PoolsState { pools: [], next_serial: 1 }) }
 }
 
-priv fn pools_close(move pools: Pools) needs { std.sys.Net, std.sys.Poll } {
+priv fn pools_close(move pools: Pools) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let Pools { state } = move pools
     std.sync.Shared.release_mutex_with<PoolsState>(move state) { move state =>
         let PoolsState { pools, .. } = move state
@@ -58,13 +58,13 @@ priv fn pools_close(move pools: Pools) needs { std.sys.Net, std.sys.Poll } {
     }
 }
 
-priv fn pool_release(move pool: Pool) needs { std.sys.Net, std.sys.Poll } {
+priv fn pool_release(move pool: Pool) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let Pool { waiting, idle, .. } = move pool
     for task in move waiting { turn_away(move task) }
     close_clients(move idle)
 }
 
-priv fn close_clients(move clients: Vec<IdleClient>) needs { std.sys.Net, std.sys.Poll } {
+priv fn close_clients(move clients: Vec<IdleClient>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     for idle in move clients {
         let IdleClient { client, .. } = move idle
         client.close()
@@ -75,7 +75,7 @@ priv fn pool_index(state: PoolsState, connection: Connection) -> Option<u64> {
     state.pools.find_index { pool => pool.serial == connection.serial }
 }
 
-priv fn pool_open(pools: Pools, options: ConnectionOptions) -> Connection needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+priv fn pool_open(pools: Pools, options: ConnectionOptions) -> Connection needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
     if options.max_connections == 0 { fail .InvalidConfig("max_connections must be at least 1") }
     let clustered = !options.cluster_nodes.is_empty()
     let config = redis_config(options, if clustered { options.cluster_nodes[0] } else { options.url })?
@@ -110,7 +110,7 @@ priv fn pool_open(pools: Pools, options: ConnectionOptions) -> Connection needs 
 }
 
 /// Connections in use at this moment are closed when they come back.
-priv fn pool_close(pools: Pools, connection: Connection) needs { std.sys.Net, std.sys.Poll } {
+priv fn pool_close(pools: Pools, connection: Connection) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let removed: Option<Pool> = std.sync.Shared.with_mutex(pools.state) { mut state =>
         match pool_index(state, connection) {
             .Some(index) => state.pools.try_remove(index),
@@ -125,7 +125,7 @@ priv fn pool_close(pools: Pools, connection: Connection) needs { std.sys.Net, st
 
 /// Takes a connection to `node` that is not known to be broken. Closes those
 /// that are.
-priv fn take_idle(pools: Pools, connection: Connection, node: str) -> Option<IdleClient> needs { std.sys.Net, std.sys.Poll } {
+priv fn take_idle(pools: Pools, connection: Connection, node: str) -> Option<IdleClient> needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let stale: Vec<IdleClient> = []
     let taken: Option<IdleClient> = std.sync.Shared.with_mutex(pools.state) { mut state =>
         match pool_index(state, connection) {
@@ -154,7 +154,7 @@ priv fn take_idle_from(mut pool: Pool, node: str, mut stale: Vec<IdleClient>) ->
 }
 
 /// [[take_idle]], but testing a connection that may have been dropped.
-priv fn take_working(pools: Pools, connection: Connection, node: str) -> Option<IdleClient> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn take_working(pools: Pools, connection: Connection, node: str) -> Option<IdleClient> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     match take_idle(pools, connection, node) {
         .Some(idle) => {
             let rested_ns = std.sys.Clock.now().saturating_sub(idle.used_ns)
@@ -169,7 +169,7 @@ priv fn take_working(pools: Pools, connection: Connection, node: str) -> Option<
 
 /// Returns a connection for reuse, or closes it when it broke or its pool has
 /// been closed.
-priv fn give_back(pools: Pools, connection: Connection, move idle: IdleClient) needs { std.sys.Net, std.sys.Poll } {
+priv fn give_back(pools: Pools, connection: Connection, move idle: IdleClient) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let broken = idle.client.is_closed()
     let rejected: Option<IdleClient> = std.sync.Shared.with_mutex(pools.state) { mut state =>
         match pool_index(state, connection) {
@@ -220,7 +220,7 @@ priv fn dial_settings(pools: Pools, connection: Connection, node: str) -> Dial f
     dial
 }
 
-priv fn connect_once(dial: Dial) -> redis.Client needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { redis.Error } {
+priv fn connect_once(dial: Dial) -> redis.Client needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { redis.Error } {
     let client = if dial.options.root_certificates.is_empty() {
         redis.Client.connect(dial.config)?
     } else {
@@ -241,7 +241,7 @@ priv fn connect_once(dial: Dial) -> redis.Client needs { std.sys.Net, std.sys.Dn
 /// One that was missing in a transaction would not stop those after it, which
 /// must not run first. A server only loses scripts when it restarts or another
 /// takes over, and then there are new connections.
-priv fn prepare(mut client: redis.Client, name: str, scripts: [Script]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+priv fn prepare(mut client: redis.Client, name: str, scripts: [Script]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { redis.Error } {
     let query: Vec<redis.Arg> = [.Str("SCRIPT"), .Str("EXISTS")]
     for script in scripts { query.push(.Str(script.sha.clone())) }
     let asked = redis.Pipeline.new()
@@ -276,7 +276,7 @@ priv fn is_worth_retrying(error: redis.Error) -> bool {
 }
 
 /// Connects, retrying with growing delays as [[Reconnect]] says.
-priv fn connect(dial: Dial) -> redis.Client needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+priv fn connect(dial: Dial) -> redis.Client needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
     let retry = dial.options.reconnect
     let delay_ms = retry.min_delay_ms
     let retries: u64 = 0
@@ -308,7 +308,7 @@ priv fn with_client<T>(
     connection: Connection,
     node: str,
     body: (mut redis.Client) -> Result<T, redis.Error> from {},
-) -> Result<T, redis.Error> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+) -> Result<T, redis.Error> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
     let _ = take_turn(pools, connection, node, [])?
     defer end_turn(pools, connection)
     let idle = borrow_client(pools, connection, node)?
@@ -319,7 +319,7 @@ priv fn with_client<T>(
 }
 
 /// A connection to `node` for a task whose turn it is.
-priv fn borrow_client(pools: Pools, connection: Connection, node: str) -> IdleClient needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+priv fn borrow_client(pools: Pools, connection: Connection, node: str) -> IdleClient needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
     match take_working(pools, connection, node) {
         .Some(idle) => idle,
         .None => {
@@ -330,7 +330,7 @@ priv fn borrow_client(pools: Pools, connection: Connection, node: str) -> IdleCl
 }
 
 /// Runs one script call on `node`, on its own or along with others.
-priv fn run_script_on(pools: Pools, connection: Connection, node: str, script: [redis.Arg]) -> Result<redis.Value, redis.Error> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+priv fn run_script_on(pools: Pools, connection: Connection, node: str, script: [redis.Arg]) -> Result<redis.Value, redis.Error> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
     if take_turn(pools, connection, node, script)? is .Some(reply) { return reply }
     let idle = {
         errdefer end_turn(pools, connection)
@@ -352,7 +352,7 @@ priv fn run_script_on(pools: Pools, connection: Connection, node: str, script: [
 }
 
 /// The replies to `script` and those of `others`, in this order.
-priv fn run_together(mut client: redis.Client, script: [redis.Arg], others: [Waiting]) -> Vec<Result<redis.Value, redis.Error>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn run_together(mut client: redis.Client, script: [redis.Arg], others: [Waiting]) -> Vec<Result<redis.Value, redis.Error>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let pipeline = redis.Pipeline.new()
     pipeline.cmd(script)
     for other in others { pipeline.cmd(other.script) }
@@ -377,7 +377,7 @@ priv fn run_together(mut client: redis.Client, script: [redis.Arg], others: [Wai
 
 /// Stores the replies in `result`, even if the task gets cancelled meanwhile:
 /// that must not fail the others whose scripts are in the pipeline.
-priv fn finish_pipeline(mut client: redis.Client, move pipeline: redis.Pipeline, mut result: Result<Vec<Result<redis.Value, redis.ServerError>>, redis.Error>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn finish_pipeline(mut client: redis.Client, move pipeline: redis.Pipeline, mut result: Result<Vec<Result<redis.Value, redis.ServerError>>, redis.Error>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     // Only in a `defer` do connections go on working in a cancelled task.
     defer { result = try client.exec_pipeline(move pipeline) }
 }
@@ -407,7 +407,7 @@ priv fn with_node<T>(
     key: str,
     body: (mut redis.Client, bool) -> Result<T, redis.Error> from {},
     refusal: (T) -> Option<redis.ServerError>,
-) -> T needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+) -> T needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
     let node = node_for(pools, connection, key)?
     let asking = false
     let redirects: u64 = 0
@@ -467,7 +467,7 @@ priv fn patience_ns(pools: Pools, connection: Connection) -> u64 {
     if timeout_ms == 0 { std.u64.MAX } else { timeout_ms.saturating_mul(1_000_000) }
 }
 
-priv fn pool_run(pools: Pools, connection: Connection, key: str, command: [redis.Arg]) -> redis.Value needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+priv fn pool_run(pools: Pools, connection: Connection, key: str, command: [redis.Arg]) -> redis.Value needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
     if !command.is_empty() && command[0] == .Str("EVALSHA") {
         let node = node_for(pools, connection, key)?
         match run_script_on(pools, connection, node, command)? {
@@ -491,7 +491,7 @@ priv fn pool_run_all(
     key: str,
     commands: [Vec<redis.Arg>],
     atomic: bool,
-) -> Vec<Result<redis.Value, redis.ServerError>> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+) -> Vec<Result<redis.Value, redis.ServerError>> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
     if commands.is_empty() { return [] }
     if atomic {
         let replies = with_node<Vec<Result<redis.Value, redis.ServerError>>>(
@@ -598,7 +598,7 @@ priv fn pool_primaries(pools: Pools, connection: Connection) -> Vec<str> fails {
     nodes
 }
 
-priv fn pool_run_on(pools: Pools, connection: Connection, address: str, command: [redis.Arg]) -> redis.Value needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+priv fn pool_run_on(pools: Pools, connection: Connection, address: str, command: [redis.Arg]) -> redis.Value needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
     let (_, is_cluster) = known_primaries(pools, connection)?
     if !is_cluster { return pool_run(pools, connection, "", command)? }
     let asked = try with_client(pools, connection, address) { mut client => try client.cmd(command) }
