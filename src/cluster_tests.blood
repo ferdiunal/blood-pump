@@ -82,7 +82,7 @@ priv fn move_back(moving: Moving) needs { Redis } fails { Error } {
 priv fn has_cluster() -> bool needs { std.sys.Env } { std.sys.Env.var("REDIS_CLUSTER") is .Some(_) }
 
 test "commands sent together run once each while their slot is being moved" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         if !has_cluster() { return }
         let connection = Redis.open(test_connection())?
         defer Redis.close(connection)
@@ -100,7 +100,7 @@ test "commands sent together run once each while their slot is being moved" {
 }
 
 test "a command waits for a cluster that is moving its keys, but not for ever" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         if !has_cluster() { return }
         let connection = Redis.open(test_connection())?
         defer Redis.close(connection)
@@ -127,7 +127,7 @@ test "a command waits for a cluster that is moving its keys, but not for ever" {
 }
 
 test "a worker processes each job once although its queue moves to another node" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         if !has_cluster() { return }
         let prefix = "{${test_name()?}}"
         let queue = Queue.open("moving", connection: test_connection(), prefix: prefix.clone())?

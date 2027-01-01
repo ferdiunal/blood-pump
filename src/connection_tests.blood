@@ -30,7 +30,7 @@ test "fields win over the connection URL" {
 }
 
 test "a command round-trips through the pool" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let connection = Redis.open(test_connection())?
         assert Redis.run(connection, "", command("ECHO hi"))?.into_str()? == "hi"
         Redis.close(connection)
@@ -39,7 +39,7 @@ test "a command round-trips through the pool" {
 }
 
 test "server errors leave the connection usable" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let connection = Redis.open(ConnectionOptions { max_connections: 1, ..test_connection() })?
         let id = Redis.run(connection, "", command("CLIENT ID"))?
         assert (try Redis.run(connection, "", command("NOPE"))) is .Err(.Redis(.Server(_)))
@@ -48,7 +48,7 @@ test "server errors leave the connection usable" {
 }
 
 test "a lost connection fails one command and then recovers" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let connection = Redis.open(ConnectionOptions { max_connections: 1, ..test_connection() })?
         let other = Redis.open(test_connection())?
         let id = reply_text(Redis.run(connection, "", command("CLIENT ID"))?) ?? ""
@@ -59,7 +59,7 @@ test "a lost connection fails one command and then recovers" {
 }
 
 test "transactions reply per command" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let connection = Redis.open(test_connection())?
         let key = "bullmq-test:tx:${std.Uuid.v4()?.text()}"
         let replies = Redis.run_all(connection, key, [
@@ -79,7 +79,7 @@ test "transactions reply per command" {
 }
 
 test "unreachable servers fail after the configured retries" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let started = std.sys.Clock.now()
         let opened = try Redis.open(ConnectionOptions { host: "127.0.0.1", port: 1, reconnect: .{ max_retries: 2, min_delay_ms: 20 } })
         assert opened is .Err(.Redis(_))
@@ -88,7 +88,7 @@ test "unreachable servers fail after the configured retries" {
 }
 
 test "more callers than connections take turns" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let connection = Redis.open(ConnectionOptions { max_connections: 2, ..test_connection() })?
         let key = "bullmq-test:turns:${std.Uuid.v4()?.text()}"
         std.tasks.par_for([0u64, 1, 2, 3, 4, 5, 6, 7]) { _ =>

@@ -2,7 +2,7 @@
 namespace examples.events
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, bullmq.Redis.Live } {
         try { follow()? } catch { e => {
             examples.say("failed: $e")
             return 1

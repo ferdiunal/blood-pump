@@ -3,7 +3,7 @@
 namespace examples.worker
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, bullmq.Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Disabled, bullmq.Redis.Live } {
         // Before any task starts, so that all threads leave the signals to us.
         let signals = std.sys.Signals.open([.Int, .Term]) ?? return 1
         let result = try send_emails(signals)

@@ -1,7 +1,7 @@
 namespace bullmq
 
 test "a scheduler adds its first job at once and the rest on time" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue)?
@@ -21,7 +21,7 @@ test "a scheduler adds its first job at once and the rest on time" {
 }
 
 test "a cron scheduler keeps its job delayed until it is due" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let job = queue.upsert_scheduler("report", pattern: "0 9 * * 1-5", tz: "Europe/Istanbul")?
@@ -35,7 +35,7 @@ test "a cron scheduler keeps its job delayed until it is due" {
 }
 
 test "a cron scheduler continues after each run" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue)?
@@ -48,7 +48,7 @@ test "a cron scheduler continues after each run" {
 }
 
 test "upserting replaces the schedule and its waiting job" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let start_ms = now_ms() + 60_000
@@ -63,7 +63,7 @@ test "upserting replaces the schedule and its waiting job" {
 }
 
 test "schedulers are listed by when they are due" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let now = now_ms()
@@ -77,7 +77,7 @@ test "schedulers are listed by when they are due" {
 }
 
 test "schedules that make no sense are refused" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         assert (try queue.upsert_scheduler("s", SchedulerOptions {})) is .Err(.InvalidConfig(_))

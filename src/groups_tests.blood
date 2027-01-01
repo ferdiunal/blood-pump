@@ -18,7 +18,7 @@ priv fn completed_names(events: [WorkerEvent]) -> Vec<str> {
 }
 
 test "groups take turns, after jobs without a group" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         for name in ["a1", "a2", "a3"] { add_grouped(queue, "a", name)? }
@@ -35,7 +35,7 @@ test "groups take turns, after jobs without a group" {
 }
 
 test "priorities and lifo apply within a group" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         for (name, priority) in [("low", 9u64), ("high", 1u64), ("none", 0u64), ("high2", 1u64)] {
@@ -53,7 +53,7 @@ test "priorities and lifo apply within a group" {
 }
 
 test "a group never exceeds its concurrency" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         queue.set_group_concurrency("vip", 3)?
@@ -89,7 +89,7 @@ test "a group never exceeds its concurrency" {
 }
 
 test "each group has its own rate limit" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         queue.set_group_rate_limit("b", RateLimit { max: 5, duration_ms: 1000 })?
@@ -107,7 +107,7 @@ test "each group has its own rate limit" {
 }
 
 test "a group's rate limit holds at the very end of each period" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         add_grouped(queue, "a", "a", 200)?
@@ -123,7 +123,7 @@ test "a group's rate limit holds at the very end of each period" {
 }
 
 test "a processor can rate limit its group" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         for name in ["a1", "a2"] { add_grouped(queue, "a", name)? }
@@ -147,7 +147,7 @@ test "a processor can rate limit its group" {
 }
 
 test "a paused group is left out until resumed" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         assert queue.pause_group("a")? && !queue.pause_group("a")?
@@ -174,7 +174,7 @@ test "a paused group is left out until resumed" {
 }
 
 test "a full group refuses jobs" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let group = Group { id: "a", max_size: 2 }
@@ -199,7 +199,7 @@ test "a full group refuses jobs" {
 }
 
 test "delayed and retried jobs return to their group" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let _ = queue.add("late", 0u64, group: Group { id: "a" }, delay_ms: 30)?
@@ -223,7 +223,7 @@ test "delayed and retried jobs return to their group" {
 }
 
 test "removing, draining and obliterating reach grouped jobs" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         add_grouped(queue, "a", "a", 3)?
@@ -238,7 +238,7 @@ test "removing, draining and obliterating reach grouped jobs" {
 }
 
 test "jobs can be grouped in bulk and in flows" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let flows = test_flows()?
@@ -262,7 +262,7 @@ test "jobs can be grouped in bulk and in flows" {
 }
 
 test "jobs lost by their worker or taken away do not block their group" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         add_grouped(queue, "a", "a", 3)?
@@ -287,7 +287,7 @@ test "jobs lost by their worker or taken away do not block their group" {
 }
 
 test "limits hold among several workers while jobs fail and wait" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let total: u64 = 240
@@ -357,7 +357,7 @@ priv fn tracked(job: Job, running: std.sync.Mutex<Vec<u64>>, exceeded: std.sync.
 }
 
 test "a scheduler can fill a group" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let options = JobOptions { group: Group { id: "a" } }
@@ -380,7 +380,7 @@ test "a scheduler can fill a group" {
 }
 
 test "a group can be emptied, and its jobs keep their priority" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         add_grouped(queue, "a", "a", 3)?

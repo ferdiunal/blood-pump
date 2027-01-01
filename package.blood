@@ -1,8 +1,9 @@
 /// A Redis-backed job queue for Blood, compatible with BullMQ.
 Package {
     name: "bullmq"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "src"
+    ffi: Ffi { symbols: [] }
     caps: [.Clock, .Fs, .Net, .Random, .Env, .Scheduler, .Stdio]
     deps: [
         Dep { name: "redis", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }

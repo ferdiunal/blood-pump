@@ -59,7 +59,7 @@ priv fn open_socket(host: str, port: u16, timeout_ms: u64) -> std.os.Fd needs { 
 
 /// Connects and signs in as the pooled connections do. Returns the socket,
 /// for sending, and the half that reads from it.
-priv fn wire_open(config: redis.Config, name: str) -> (std.os.Fd, Inward) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+priv fn wire_open(config: redis.Config, name: str) -> (std.os.Fd, Inward) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { redis.Error } {
     let fd = open_socket(config.host, config.port, config.connect_timeout_ms)?
     let poller = match try std.sys.Poll.open() {
         .Ok(poller) => poller,
@@ -233,7 +233,7 @@ priv fn slot_close(move slot: LineSlot) needs { std.sys.Net, std.sys.Poll } {
 
 /// Opens a line to the node that serves `key`, or `.None` where there are no
 /// lines: over TLS.
-priv fn line_open(pools: Pools, lines: Lines, connection: Connection, key: str) -> Option<Line> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn line_open(pools: Pools, lines: Lines, connection: Connection, key: str) -> Option<Line> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { Error } {
     let dial = dial_settings(pools, connection, node_for(pools, connection, key)?)?
     if !(dial.config.tls is .Disable) { return .None }
     let (fd, inward) = try { wire_open(dial.config, dial.options.client_name)? } catch { e => fail .Redis(e) }
@@ -290,7 +290,7 @@ priv fn take_inward(lines: Lines, line: Line) -> Inward fails { Error } {
 
 /// Ends the connection of a line whose halves may be in use. The server
 /// closes it in turn, which whoever waits for replies sees.
-priv fn slot_end(mut slot: LineSlot) needs { std.sys.Net } {
+priv fn slot_end(mut slot: LineSlot) needs { std.sys.Net, std.os.Libc } {
     if slot.is_over { return }
     slot.is_over = true
     let handle = std.os.from_raw(slot.raw)
@@ -300,8 +300,7 @@ priv fn slot_end(mut slot: LineSlot) needs { std.sys.Net } {
 
 /// Takes the line off the list once both its halves are back and it is over.
 priv fn take_over(mut state: LinesState, index: u64) -> Option<LineSlot> {
-    let slot = state.slots[index]
-    if !slot.is_over || slot.outward is .None || slot.inward is .None { return .None }
+    if !state.slots[index].is_over || state.slots[index].outward is .None || state.slots[index].inward is .None { return .None }
     state.slots.try_remove(index)
 }
 
@@ -309,7 +308,7 @@ priv fn take_over(mut state: LinesState, index: u64) -> Option<LineSlot> {
 ///
 /// A line is only taken off the list with both halves, so that of a half in
 /// use is still there.
-priv fn put_halves(lines: Lines, line: Line, move outward: Option<std.os.Fd>, move inward: Option<Inward>, failed: bool) needs { std.sys.Net, std.sys.Poll } {
+priv fn put_halves(lines: Lines, line: Line, move outward: Option<std.os.Fd>, move inward: Option<Inward>, failed: bool) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let over: Option<LineSlot> = std.sync.Shared.with_mutex(lines.state) { mut state =>
         let .Some(index) = state.slots.find_index({ slot => slot.serial == line.serial }) else { return .None }
         if outward is .Some(_) { std.mem.swap(mut state.slots[index].outward, mut outward) }
@@ -325,7 +324,7 @@ priv fn put_halves(lines: Lines, line: Line, move outward: Option<std.os.Fd>, mo
 }
 
 /// Closes a line. A task that waits for replies on it fails soon.
-priv fn line_close(lines: Lines, line: Line) needs { std.sys.Net, std.sys.Poll } {
+priv fn line_close(lines: Lines, line: Line) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let over: Option<LineSlot> = std.sync.Shared.with_mutex(lines.state) { mut state =>
         let .Some(index) = state.slots.find_index({ slot => slot.serial == line.serial }) else { return .None }
         slot_end(mut state.slots[index])
@@ -338,15 +337,15 @@ priv fn line_close(lines: Lines, line: Line) needs { std.sys.Net, std.sys.Poll }
 }
 
 /// Closes the lines of a pool that is being closed.
-priv fn lines_close_of(lines: Lines, connection: Connection) needs { std.sys.Net, std.sys.Poll } {
+priv fn lines_close_of(lines: Lines, connection: Connection) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     let serials: Vec<u64> = std.sync.Shared.with_mutex(lines.state) { mut state =>
-        [slot.serial for slot in state.slots if slot.pool == connection.serial]
+        [state.slots[i].serial for i in 0..state.slots.len() if state.slots[i].pool == connection.serial]
     }
     for serial in serials { line_close(lines, Line { serial }) }
 }
 
 /// Sends commands on a line. A failure closes the line.
-priv fn line_send(lines: Lines, line: Line, commands: [Vec<redis.Arg>]) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+priv fn line_send(lines: Lines, line: Line, commands: [Vec<redis.Arg>]) needs { std.sys.Net, std.sys.Poll, std.os.Libc } fails { Error } {
     let fd = take_outward(lines, line)?
     let sent = try wire_send(fd, commands)
     put_halves(lines, line, .Some(fd), .None, sent.is_err())
@@ -358,7 +357,7 @@ priv fn line_send(lines: Lines, line: Line, commands: [Vec<redis.Arg>]) needs { 
 
 /// Reads the next `least` to `most` replies of a line. A failure closes the
 /// line.
-priv fn line_receive(lines: Lines, line: Line, least: u64, most: u64) -> Vec<Result<redis.Value, redis.ServerError>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+priv fn line_receive(lines: Lines, line: Line, least: u64, most: u64) -> Vec<Result<redis.Value, redis.ServerError>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { Error } {
     let inward = take_inward(lines, line)?
     let received = try wire_receive(mut inward, least, most)
     put_halves(lines, line, .None, .Some(inward), received.is_err())

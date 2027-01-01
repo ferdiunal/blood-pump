@@ -13,7 +13,7 @@ priv fn leaf(queue: Queue, name: str) -> FlowJob { FlowJob { name: name.clone(),
 priv fn with_child(queue: Queue, move child: FlowJob) -> FlowJob { FlowJob { name: "p", queue: queue.name.clone(), children: [child] } }
 
 test "a parent runs after its children and sees what they returned" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let parents = test_queue()?
         defer destroy(parents)
         let children = test_queue()?
@@ -50,7 +50,7 @@ test "a parent runs after its children and sees what they returned" {
 }
 
 test "trees can be deep and are read back with limits" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let flows = test_flows()?
@@ -78,7 +78,7 @@ test "trees can be deep and are read back with limits" {
 }
 
 test "a failing child decides over its parent" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let children = test_queue()?
@@ -108,7 +108,7 @@ test "a failing child decides over its parent" {
 }
 
 test "queue defaults apply to the jobs of a flow" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let defaults: Map<str, JobOptions> = Map.new()
@@ -144,7 +144,7 @@ test "queue defaults apply to the jobs of a flow" {
 }
 
 test "a flow can hang below an existing job" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let flows = test_flows()?
@@ -162,7 +162,7 @@ test "a flow can hang below an existing job" {
 }
 
 test "a duplicate root reports the existing job" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let flows = test_flows()?
@@ -174,7 +174,7 @@ test "a duplicate root reports the existing job" {
 }
 
 test "jobs can wait for children they add themselves" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue, concurrency: 2)?
@@ -200,7 +200,7 @@ test "jobs can wait for children they add themselves" {
 }
 
 test "malformed flows are refused before anything is added" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let flows = test_flows()?

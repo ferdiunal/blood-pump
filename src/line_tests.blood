@@ -22,7 +22,7 @@ priv fn test_line(options: ConnectionOptions) -> (Connection, Option<Line>) need
 }
 
 test "a line takes commands ahead of the replies, which come in order" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let (connection, opened) = test_line(test_connection())?
         defer Redis.close(connection)
         let .Some(line) = opened else { return }
@@ -41,7 +41,7 @@ test "a line takes commands ahead of the replies, which come in order" {
 }
 
 test "a line returns the replies that have come, without waiting for the rest" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let (connection, opened) = test_line(test_connection())?
         defer Redis.close(connection)
         let .Some(line) = opened else { return }
@@ -54,7 +54,7 @@ test "a line returns the replies that have come, without waiting for the rest" {
 }
 
 test "replies larger than one read arrive whole" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let (connection, opened) = test_line(test_connection())?
         defer Redis.close(connection)
         let .Some(line) = opened else { return }
@@ -66,7 +66,7 @@ test "replies larger than one read arrive whole" {
 }
 
 test "what was read is dropped as replies are taken, also in the middle of one" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let (connection, opened) = test_line(test_connection())?
         defer Redis.close(connection)
         let .Some(line) = opened else { return }
@@ -82,7 +82,7 @@ test "what was read is dropped as replies are taken, also in the middle of one" 
 }
 
 test "a line signs in like the pool, under its name and in its database" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let options = test_connection()
         let clustered = !options.cluster_nodes.is_empty()
         let (connection, opened) = test_line(ConnectionOptions { client_name: "line-test", db: if clustered { .None } else { .Some(3) }, ..options })?
@@ -96,7 +96,7 @@ test "a line signs in like the pool, under its name and in its database" {
 }
 
 test "a line that fails is closed, and so are the lines of a closed pool" {
-    provide { std.sys.Host, Redis.Live } {
+    provide { std.sys.Host, tls.Unaudited, Redis.Live } {
         let (connection, opened) = test_line(ConnectionOptions { response_timeout_ms: 150, ..test_connection() })?
         defer Redis.close(connection)
         let .Some(line) = opened else { return }
@@ -123,7 +123,7 @@ test "a line that fails is closed, and so are the lines of a closed pool" {
 }
 
 test "one task sends while another waits for the replies" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let (connection, opened) = test_line(test_connection())?
         defer Redis.close(connection)
         let .Some(line) = opened else { return }
@@ -150,7 +150,7 @@ test "one task sends while another waits for the replies" {
 }
 
 test "closing a line, or cancelling the task, ends a wait for replies" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let (connection, opened) = test_line(test_connection())?
         defer Redis.close(connection)
         let .Some(line) = opened else { return }

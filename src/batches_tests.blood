@@ -38,7 +38,7 @@ priv fn add_named(queue: Queue, names: [str], group: str = "") needs { Redis, st
 }
 
 test "batches hold as many jobs as there are, up to their size" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         add_named(queue, ["a", "b", "c", "d", "e"])?
@@ -52,7 +52,7 @@ test "batches hold as many jobs as there are, up to their size" {
 }
 
 test "jobs of a batch fail alone or together" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         for name in ["a", "bad", "c"] { let _ = queue.add(name, 0u64, attempts: 3, backoff: .Fixed(50))? }
@@ -80,7 +80,7 @@ test "jobs of a batch fail alone or together" {
 }
 
 test "a batch waits for enough jobs, but no longer than its timeout" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         add_named(queue, ["a", "b"])?
@@ -109,7 +109,7 @@ test "a batch waits for enough jobs, but no longer than its timeout" {
 }
 
 test "batches mix groups in turns, and do not wait for them" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         add_named(queue, ["a1", "a2", "a3"], "a")?
@@ -123,7 +123,7 @@ test "batches mix groups in turns, and do not wait for them" {
 }
 
 test "with affinity, a batch never mixes groups" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         add_named(queue, ["a1", "a2", "a3", "a4"], "a")?
@@ -138,7 +138,7 @@ test "with affinity, a batch never mixes groups" {
 }
 
 test "with affinity, limits of a group cut its batches short" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         add_named(queue, ["a1", "a2", "a3"], "a")?
@@ -153,7 +153,7 @@ test "with affinity, limits of a group cut its batches short" {
 }
 
 test "with affinity, each group waits for enough jobs on its own" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         add_named(queue, ["a1"], "a")?
@@ -192,7 +192,7 @@ test "with affinity, each group waits for enough jobs on its own" {
 }
 
 test "a rate limited batch is put back in order" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         add_named(queue, ["a1", "a2"], "a")?
@@ -217,7 +217,7 @@ test "a rate limited batch is put back in order" {
 }
 
 test "jobs that must fail are kept out of batches" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         add_named(queue, ["a", "b", "c"])?
@@ -231,7 +231,7 @@ test "jobs that must fail are kept out of batches" {
 }
 
 test "a job in a batch cannot complete before its children" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         add_named(queue, ["parent", "other"])?
@@ -250,7 +250,7 @@ test "a job in a batch cannot complete before its children" {
 }
 
 test "a batch can be cancelled and has a time limit" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         add_named(queue, ["a", "b", "c", "d"])?
@@ -272,7 +272,7 @@ test "a batch can be cancelled and has a time limit" {
 }
 
 test "limits of the queue cut batches short" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         add_named(queue, ["a", "b", "c", "d", "e"])?
@@ -292,7 +292,7 @@ test "limits of the queue cut batches short" {
 }
 
 test "batch options are checked" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Redis.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
         let queue = test_queue()?
         defer destroy(queue)
         let worker = test_worker(queue)?

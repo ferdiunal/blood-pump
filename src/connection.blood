@@ -47,7 +47,8 @@ pub struct Connection { priv serial: u64 }
 
 /// The Redis access that queues, workers and flows run on.
 ///
-/// Provide [[Redis.Live]] once, near `main`. Every pool still open when that
+/// Provide [[Redis.Live]] once, near `main`, after a layer for `tls.Tls`:
+/// `tls.Disabled` is enough without TLS. Every pool still open when that
 /// `provide` ends is closed with it.
 pub shareable service Redis {
     /// Opens a pool and connects once, so that a wrong address fails here.
@@ -81,7 +82,7 @@ pub shareable service Redis {
     fn line_close(line: Line)
 }
 
-pub layer Redis.Live: Redis needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+pub layer Redis.Live: Redis needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.os.Libc } {
     let pools: Pools = pools_new()
     defer pools_close(move pools)
     let lines: Lines = lines_new()
