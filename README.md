@@ -275,6 +275,7 @@ node benchmark.mjs 60000 10
 - **TLS:** version 1.3 only and without client certificates, which Blood's Redis package does not offer. Which TLS runs is [your choice of layer](#use). Stopping an idle worker takes up to a second over TLS. A worker has no connection of its own over TLS: there, two slots take turns at ending quick jobs, each on a connection of the pool.
 - **Sentinel** is not supported.
 - **Lost connections:** a worker waits for Redis and goes on. Elsewhere, a command on a connection that broke fails, and the caller decides whether to repeat it. A connection left alone for 5 seconds is tested before use.
+- **Unexpected replies:** an `EXEC` without an item for each command, and a `SCRIPT EXISTS` without one for each script, are errors, and that connection is not used again. `PING` must be answered with `PONG` when a pool is opened and when a connection is tested after a rest; other new connections and the lines workers end jobs on are not pinged. Where a reply that cannot be read would pass for "no job" or "done" (reading a job, its state or lists of jobs, counting, taking, finishing, delaying, events), the call fails. Other commands still read such a reply as empty or zero. The command is not repeated: whether its script ran is then unknown.
 - **Cron time zones** are read from the system's time zone database, which small container images may lack. UTC, the default, needs none.
 
 ## Develop

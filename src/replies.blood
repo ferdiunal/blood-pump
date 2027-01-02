@@ -47,3 +47,6 @@ priv fn reply_hash(value: redis.Value) -> Map<str, str> {
     }
     hash
 }
+
+/// The error for a reply that does not have the shape its command promises.
+priv fn unexpected_reply(expected: str, reply: redis.Value) -> Error { .Redis(.TypeMismatch { expected: "$expected", got: reply.type_name() }) }

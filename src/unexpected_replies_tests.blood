@@ -1,0 +1,611 @@
+/// What the library makes of replies that no Redis server should send, from a
+/// server of the test's own.
+namespace bullmq
+
+/// What the fake server answers.
+@derive(Copy)
+priv struct Fake {
+    /// To `PING`.
+    priv ping: view str = "+PONG\r\n"
+    /// To every `PING` of a damaged connection after its first, unless empty.
+    priv later_ping: view str = ""
+    /// To `SCRIPT EXISTS`; empty says that it has every script.
+    priv scripts: view str = ""
+    /// To `EXEC` on a damaged connection.
+    priv exec: view str = "*0\r\n"
+    /// How many connections are damaged, counting from the first. The others
+    /// answer `EXEC` with `+OK` for each command.
+    priv damaged: u64 = 1_000
+    /// To every other command outside a transaction. `NUMBER` is answered with
+    /// the number of the connection.
+    priv other: view str = "+OK\r\n"
+    /// The port of a Redis server to pass commands on to, or 0 to answer them
+    /// here. `exec` then replaces the reply to the first `EXEC` only.
+    priv upstream: u16 = 0
+}
+
+/// One connection to the fake server.
+priv struct Peer {
+    priv number: u64
+    priv socket: std.os.Fd
+    priv upstream: Option<std.os.Fd> = .None
+    priv received: std.bytes.Bytes
+    priv at: u64 = 0
+    priv decoder: redis.Decoder
+    priv answered: std.bytes.Bytes
+    priv answered_at: u64 = 0
+    priv answer_decoder: redis.Decoder
+    priv pings: u64 = 0
+    priv queued: Option<u64> = .None
+}
+
+priv fn listen() -> (std.os.Fd, ConnectionOptions) needs { std.sys.Net } fails { std.Malformed, std.sys.IoError } {
+    let address = std.sys.SocketAddr.from_ip(std.sys.IpAddr.parse("127.0.0.1")?, 0)
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions {})?
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(port) => port,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        }
+    }
+    (listener, ConnectionOptions { url: "redis://127.0.0.1:$port", max_connections: 1 })
+}
+
+/// Serves all connections until `stop` is set. It runs in the task of the test
+/// and the client in another, because a listener cannot be moved into a `fork`.
+priv fn serve(move listener: std.os.Fd, fake: Fake, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Poll } {
+    let peers: Vec<Peer> = []
+    let served: Option<()> = try serve_peers(listener, mut peers, fake, stop)
+    std.sys.Net.close_quiet(move listener)
+    for peer in move peers { close_peer(move peer) }
+    assert served is .Some(_)
+}
+
+priv fn close_peer(move peer: Peer) needs { std.sys.Net } {
+    let Peer { socket, upstream, .. } = move peer
+    std.sys.Net.close_quiet(move socket)
+    match move upstream {
+        .Some(server) => std.sys.Net.close_quiet(move server),
+        .None => {}
+    }
+}
+
+priv fn serve_peers(listener: std.os.Fd, mut peers: Vec<Peer>, fake: Fake, stop: std.sync.Atomic<bool>) needs { std.sys.Net, std.sys.Poll } fails { std.Malformed, std.sys.IoError, redis.Error } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let accepted: u64 = 0
+    let damaging = true
+    while !stop.load(.SeqCst) {
+        events.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(5_000_000))?
+        for event in events {
+            if event.token.raw == 0 {
+                accepted += 1
+                peers.push_linear(accept_peer(listener, fake, accepted)?)
+                std.sys.Poll.register_fd(mut poller, peers[peers.len() - 1].socket.borrow(), std.sys.Token { raw: accepted }, std.sys.Interest.of(.Readable))?
+                continue
+            }
+            let number = event.token.raw
+            let .Some(i) = peers.find_index({ peer => peer.number == number }) else { continue }
+            if receive(mut peers[i])? == 0 {
+                std.sys.Poll.deregister_fd(mut poller, peers[i].socket.borrow())?
+                if peers.try_remove(i) is .Some(peer) { close_peer(move peer) }
+                continue
+            }
+            answer(mut peers[i], fake, mut damaging)?
+        }
+    }
+}
+
+priv fn accept_peer(listener: std.os.Fd, fake: Fake, number: u64) -> Peer needs { std.sys.Net } fails { std.Malformed, std.sys.IoError } {
+    let socket = std.sys.Net.accept(listener)?
+    errdefer std.sys.Net.close_quiet(move socket)
+    let upstream: Option<std.os.Fd> = if fake.upstream == 0 {
+        .None
+    } else {
+        let address = std.sys.SocketAddr.from_ip(std.sys.IpAddr.parse("127.0.0.1")?, fake.upstream)
+        .Some(std.sys.Net.connect(address, .None)?)
+    }
+    Peer {
+        number
+        socket
+        upstream
+        received: std.bytes.Bytes.new()
+        decoder: redis.Decoder.new()
+        answered: std.bytes.Bytes.new()
+        answer_decoder: redis.Decoder.new()
+    }
+}
+
+priv fn receive(mut peer: Peer) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.recv_upto(peer.socket, mut peer.received, 65_536)?
+}
+
+/// Answers the commands that have arrived in full.
+priv fn answer(mut peer: Peer, fake: Fake, mut damaging: bool) needs { std.sys.Net } fails { std.sys.IoError, redis.Error } {
+    while peer.at < peer.received.len() {
+        let start = peer.at
+        let next = start
+        let decoded = peer.decoder.decode_value(peer.received.view_of(), mut next)?
+        peer.at = next
+        let .Some(value) = move decoded else { break }
+        let words = reply_texts(value)
+        let name = if words.is_empty() { "" } else { words[0].clone() }
+        if fake.upstream > 0 {
+            // A wait for jobs would hold up everyone else, so it gets no reply.
+            if name == "BZPOPMIN" { continue }
+            pass_on(mut peer, fake, name, start, mut damaging)?
+        } else {
+            let reply = made_up(mut peer, fake, name, words.len())
+            std.sys.Net.send(peer.socket, std.bytes.of_str(reply))?
+        }
+    }
+}
+
+priv fn made_up(mut peer: Peer, fake: Fake, name: str, words: u64) -> str {
+    let is_damaged = peer.number <= fake.damaged
+    if name == "EXEC" {
+        let count = peer.queued ?? 0
+        peer.queued = .None
+        if is_damaged { return "${fake.exec}" }
+        let reply = "*$count\r\n"
+        for _ in 0..count { reply.push("+OK\r\n") }
+        return reply
+    }
+    if peer.queued is .Some(count) {
+        peer.queued = .Some(count + 1)
+        return "+QUEUED\r\n"
+    }
+    if name == "MULTI" {
+        peer.queued = .Some(0)
+        return "+OK\r\n"
+    }
+    if name == "SCRIPT" {
+        if !fake.scripts.is_empty() { return "${fake.scripts}" }
+        let reply = "*${words - 2}\r\n"
+        for _ in 2..words { reply.push(":1\r\n") }
+        return reply
+    }
+    if name == "PING" {
+        peer.pings += 1
+        if is_damaged && peer.pings > 1 && !fake.later_ping.is_empty() { return "${fake.later_ping}" }
+        return "${fake.ping}"
+    }
+    if name == "NUMBER" { return ":${peer.number}\r\n" }
+    "${fake.other}"
+}
+
+/// Passes on the command that starts at `start` and the server's reply to it.
+priv fn pass_on(mut peer: Peer, fake: Fake, name: str, start: u64, mut damaging: bool) needs { std.sys.Net } fails { std.sys.IoError, redis.Error } {
+    let .Some(server) = peer.upstream else { return }
+    std.sys.Net.send(server, peer.received.view_of()[start..peer.at])?
+    let from = peer.answered_at
+    loop {
+        let next = from
+        let reply = peer.answer_decoder.decode_value(peer.answered.view_of(), mut next)?
+        if reply is .Some(_) {
+            peer.answered_at = next
+            break
+        }
+        if std.sys.Net.recv_upto(server, mut peer.answered, 65_536)? == 0 { return }
+    }
+    if name == "EXEC" && damaging {
+        damaging = false
+        std.sys.Net.send(peer.socket, std.bytes.of_str(fake.exec))?
+    } else {
+        std.sys.Net.send(peer.socket, peer.answered.view_of()[from..peer.answered_at])?
+    }
+}
+
+priv fn is_refused<T>(result: Result<T, Error>) -> bool {
+    match result { .Err(.Redis(.Unsupported(_))) => true, _ => false }
+}
+
+priv fn is_mismatch<T>(result: Result<T, Error>) -> bool {
+    match result { .Err(.Redis(.TypeMismatch { .. })) => true, _ => false }
+}
+
+priv fn fake_queue(connection: Connection) -> Queue needs { Redis } fails { Error } {
+    Queue.on(connection, "q", QueueOptions { skip_meta_update: true })?
+}
+
+/// A job that is not in any server.
+priv fn made_up_job(queue: Queue, options: JobOptions = JobOptions {}) -> Job {
+    added_job(queue.connection, queue.keys, "1", NewJob {
+        name: "n"
+        data: "0"
+        parent: .None
+        timestamp_ms: 1
+        options: options.clone()
+    })
+}
+
+test "an EXEC reply with too few or too many items is an error" {
+    for exec in ["*0\r\n", "*1\r\n$$1\r\n1\r\n", "*3\r\n:1\r\n:1\r\n:1\r\n"] {
+        provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
+            let (listener, options) = listen()?
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let client: std.tasks.Task<(), Error> = fork {
+                    defer stop.store(true, .SeqCst)
+                    let connection = Redis.open(options)?
+                    let replies = try Redis.run_all(connection, "k", [command("GET a"), command("GET b")], true)
+                    Redis.close(connection)
+                    assert is_refused(replies)
+                }
+                serve(move listener, Fake { exec }, stop)
+                assert client.join() is .Ok(_)
+            }
+        }
+    }
+}
+
+test "adding, moving and taking jobs fail on a short EXEC reply" {
+    for exec in ["*0\r\n", "*1\r\n$$1\r\n1\r\n"] {
+        provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
+            let (listener, options) = listen()?
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let client: std.tasks.Task<(), Error> = fork {
+                    defer stop.store(true, .SeqCst)
+                    let connection = Redis.open(options)?
+                    let queue = fake_queue(connection)?
+                    // A job of a group is parked in a second command.
+                    assert is_refused(try queue.add("n", 0u64, group: Group { id: "g" }))
+                    assert is_refused(try queue.add_bulk([BulkJob { name: "a" }, BulkJob { name: "b" }]))
+                    let job = made_up_job(queue, JobOptions { group: Group { id: "g" } })
+                    assert is_refused(try job.move_to_delayed(1_000))
+                    assert is_refused(try take_job(connection, queue.keys, Claim { token: "t" }))
+                    Redis.close(connection)
+                }
+                serve(move listener, Fake { exec }, stop)
+                assert client.join() is .Ok(_)
+            }
+        }
+    }
+}
+
+test "a server that does not answer PING with PONG is refused" {
+    // The second is what a client reads that has connected to itself.
+    for ping in ["+OK\r\n", "*1\r\n$$4\r\nPING\r\n"] {
+        provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
+            let (listener, options) = listen()?
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let client: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    defer stop.store(true, .SeqCst)
+                    assert is_refused(try Redis.open(options))
+                }
+                serve(move listener, Fake { ping }, stop)
+                client.join_ok()
+            }
+        }
+    }
+}
+
+test "counting jobs fails on a malformed reply" {
+    let short = "*7\r\n:1\r\n:1\r\n:1\r\n:1\r\n:1\r\n:1\r\n:1\r\n"
+    let worded = "*8\r\n:1\r\n:1\r\n:1\r\n:1\r\n:1\r\n:1\r\n:1\r\n+many\r\n"
+    for other in ["+OK\r\n", "*0\r\n", short, worded] {
+        provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
+            let (listener, options) = listen()?
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let client: std.tasks.Task<(), Error> = fork {
+                    defer stop.store(true, .SeqCst)
+                    let connection = Redis.open(options)?
+                    let counts = try fake_queue(connection)?.counts()
+                    Redis.close(connection)
+                    assert is_mismatch(counts)
+                }
+                serve(move listener, Fake { other }, stop)
+                assert client.join() is .Ok(_)
+            }
+        }
+    }
+}
+
+test "listing ids fails when the groups do not match the states" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
+        let (listener, options) = listen()?
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let client: std.tasks.Task<(), Error> = fork {
+                defer stop.store(true, .SeqCst)
+                let connection = Redis.open(options)?
+                let ids = try fake_queue(connection)?.job_ids([.Completed])
+                Redis.close(connection)
+                assert is_mismatch(ids)
+            }
+            serve(move listener, Fake { other: "*2\r\n*0\r\n*0\r\n" }, stop)
+            assert client.join() is .Ok(_)
+        }
+    }
+}
+
+test "counting finished jobs fails on a short reply" {
+    for other in ["*0\r\n", "*3\r\n$$1\r\n0\r\n:0\r\n:0\r\n"] {
+        provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
+            let (listener, options) = listen()?
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let client: std.tasks.Task<(), Error> = fork {
+                    defer stop.store(true, .SeqCst)
+                    let connection = Redis.open(options)?
+                    let counts = try fake_queue(connection)?.finished_since("0")
+                    Redis.close(connection)
+                    assert is_mismatch(counts)
+                }
+                serve(move listener, Fake { other }, stop)
+                assert client.join() is .Ok(_)
+            }
+        }
+    }
+}
+
+test "a listener fails to open on a short last event" {
+    // The last one has an id that is not text.
+    for other in ["+OK\r\n", "*1\r\n*0\r\n", "*1\r\n+OK\r\n", "*1\r\n*2\r\n*0\r\n*0\r\n"] {
+        provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
+            let (listener, options) = listen()?
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let client: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    defer stop.store(true, .SeqCst)
+                    assert is_mismatch(try QueueEvents.open("q", connection: options.clone()))
+                }
+                serve(move listener, Fake { other }, stop)
+                client.join_ok()
+            }
+        }
+    }
+}
+
+test "a short XREAD reply is an error" {
+    let replies = [
+        "+OK\r\n",
+        "*0\r\n",
+        "*1\r\n*0\r\n",
+        "*1\r\n*1\r\n+key\r\n",
+        "*1\r\n*2\r\n+key\r\n+OK\r\n",
+        // A whole event and half of one.
+        "*1\r\n*2\r\n+key\r\n*2\r\n*2\r\n+1-0\r\n*0\r\n*1\r\n+2-0\r\n",
+    ]
+    for other in replies {
+        provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
+            let (listener, options) = listen()?
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let client: std.tasks.Task<(), Error> = fork {
+                    defer stop.store(true, .SeqCst)
+                    let events = QueueEvents.open("q", connection: options.clone(), after: "0")?
+                    let first = try events.next(.Some(1_000))
+                    let kept = events.unread.len()
+                    let last = events.last_id.clone()
+                    events.close()
+                    assert is_mismatch(first)
+                    // Nothing of it counts as read.
+                    assert kept == 0 && last == "0"
+                }
+                serve(move listener, Fake { other }, stop)
+                assert client.join() is .Ok(_)
+            }
+        }
+    }
+}
+
+test "a listener takes no reply in time for no events" {
+    for other in ["*-1\r\n", "$$-1\r\n"] {
+        provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
+            let (listener, options) = listen()?
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let client: std.tasks.Task<(), Error> = fork {
+                    defer stop.store(true, .SeqCst)
+                    let events = QueueEvents.open("q", connection: options.clone(), after: "0")?
+                    let first = try events.next(.Some(0))
+                    events.close()
+                    assert first is .Ok(.None)
+                }
+                serve(move listener, Fake { other }, stop)
+                assert client.join() is .Ok(_)
+            }
+        }
+    }
+}
+
+test "a connection with a wrong number of EXEC items is not used again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
+        let (listener, options) = listen()?
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let client: std.tasks.Task<(), Error> = fork {
+                defer stop.store(true, .SeqCst)
+                let connection = Redis.open(options)?
+                let first = try Redis.run_all(connection, "k", [command("GET a"), command("GET b")], true)
+                let second = try Redis.run_all(connection, "k", [command("GET a"), command("GET b")], true)
+                let number = try Redis.run(connection, "k", command("NUMBER"))
+                Redis.close(connection)
+                assert is_refused(first)
+                assert second is .Ok(_) && number == .Ok(.Int(2))
+            }
+            serve(move listener, Fake { damaged: 1 }, stop)
+            assert client.join() is .Ok(_)
+        }
+    }
+}
+
+test "a rested connection that does not answer PONG is replaced" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
+        let (listener, options) = listen()?
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let client: std.tasks.Task<(), Error> = fork {
+                defer stop.store(true, .SeqCst)
+                let pools = pools_new()
+                errdefer pools_close(move pools)
+                let connection = pool_open(pools, options)?
+                // As if it had been idle since the machine started.
+                std.sync.Shared.with_mutex(pools.state) { mut state => state.pools[0].idle[0].used_ns = 0 }
+                let number = try pool_run(pools, connection, "", [.Str("NUMBER")])
+                pools_close(move pools)
+                assert number == .Ok(.Int(2))
+            }
+            serve(move listener, Fake { later_ping: "+OK\r\n", damaged: 1 }, stop)
+            assert client.join() is .Ok(_)
+        }
+    }
+}
+
+test "a server that does not list every script is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
+        let (listener, options) = listen()?
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let client: std.tasks.Task<(), std.tasks.NoError> = fork {
+                defer stop.store(true, .SeqCst)
+                assert is_refused(try Redis.open(options.clone()))
+            }
+            serve(move listener, Fake { scripts: "*0\r\n" }, stop)
+            client.join_ok()
+        }
+    }
+}
+
+test "a reply that cannot be read is not taken for no job" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
+        let (listener, options) = listen()?
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let client: std.tasks.Task<(), Error> = fork {
+                defer stop.store(true, .SeqCst)
+                let connection = Redis.open(options)?
+                let queue = fake_queue(connection)?
+                let job = try queue.job("7")
+                let state = try queue.job_state("7")
+                let jobs = try queue.jobs([.Completed])
+                let waiting = made_up_job(queue)
+                let delayed = try waiting.move_to_delayed(1_000)
+                let running = made_up_job(queue)
+                let finished = try running.move_to_completed(0u64)
+                Redis.close(connection)
+                assert job is .Err(.Redis(.TypeMismatch { got: "simple_string", .. }))
+                assert is_mismatch(state) && is_mismatch(jobs) && is_mismatch(delayed) && is_mismatch(finished)
+            }
+            serve(move listener, Fake {}, stop)
+            assert client.join() is .Ok(_)
+        }
+    }
+}
+
+test "taking a job fails on a reply that cannot be read" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
+        let (listener, options) = listen()?
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let client: std.tasks.Task<(), Error> = fork {
+                defer stop.store(true, .SeqCst)
+                let connection = Redis.open(options)?
+                let queue = fake_queue(connection)?
+                let one = try take_job(connection, queue.keys, Claim { token: "t" })
+                let batch = try take_batch(connection, queue.keys, Claim { token: "t" }, Wanted {})
+                Redis.close(connection)
+                assert is_mismatch(one) && is_mismatch(batch)
+            }
+            serve(move listener, Fake { exec: "*2\r\n+OK\r\n+OK\r\n" }, stop)
+            assert client.join() is .Ok(_)
+        }
+    }
+}
+
+test "listing jobs fails on entries that cannot be read" {
+    let replies = ["*0\r\n", "*1\r\n+OK\r\n", "*1\r\n*1\r\n+OK\r\n", "*1\r\n*1\r\n*1\r\n+1\r\n", "*1\r\n*1\r\n*2\r\n+1\r\n+OK\r\n"]
+    for other in replies {
+        provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
+            let (listener, options) = listen()?
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let client: std.tasks.Task<(), Error> = fork {
+                    defer stop.store(true, .SeqCst)
+                    let connection = Redis.open(options)?
+                    let jobs = try fake_queue(connection)?.jobs([.Completed])
+                    Redis.close(connection)
+                    assert is_mismatch(jobs)
+                }
+                serve(move listener, Fake { other }, stop)
+                assert client.join() is .Ok(_)
+            }
+        }
+    }
+}
+
+test "a worker does not spin when its wait for a job is answered with nonsense" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
+        let (listener, options) = listen()?
+        let options = ConnectionOptions { max_connections: 16, ..options.clone() }
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let client: std.tasks.Task<(), Error> = fork {
+                defer stop.store(true, .SeqCst)
+                let worker = Worker.open("q", connection: options.clone(), drain_delay_ms: 60_000)?
+                let next = try worker.next_job()
+                let started = std.sys.Clock.now()
+                let errors: u64 = 0
+                scope {
+                    let run: std.tasks.Task<(), Error> = fork { worker.run() { mut _job, _ => .Ok(.Null) }? }
+                    while errors < 3 {
+                        if worker.next_event() is .Some(.Error(_)) { errors += 1 }
+                    }
+                    worker.stop()
+                    assert run.join().is_ok()
+                }
+                worker.close()
+                assert is_mismatch(next)
+                // A pause of 100 ms follows each of the first two.
+                assert std.sys.Clock.now() - started >= 200_000_000
+            }
+            serve(move listener, Fake { exec: "*2\r\n*0\r\n*4\r\n:0\r\n:0\r\n:0\r\n:0\r\n", damaged: 1_000 }, stop)
+            assert client.join() is .Ok(_)
+        }
+    }
+}
+
+/// Against a real server behind the fake one, which only damages the reply to
+/// the first transaction: the one that takes the job.
+test "after a short EXEC the worker goes on and the job runs once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, Redis.Live } {
+        let direct = test_connection()
+        // The fake server speaks neither TLS nor cluster.
+        if direct.cluster_nodes.is_empty() && direct.root_certificates.is_empty() {
+            let server = redis_config(direct, direct.url)?
+            let queue = test_queue()?
+            defer destroy(queue)
+            let _ = queue.add("n", 0u64)?
+            let (listener, options) = listen()?
+            let options = ConnectionOptions { max_connections: 16, ..options.clone() }
+            let stop = std.sync.Atomic.new(false)
+            let runs = std.sync.Atomic.new(0u64)
+            scope {
+                let client: std.tasks.Task<(), Error> = fork {
+                    defer stop.store(true, .SeqCst)
+                    let worker = Worker.open(queue.name, connection: options.clone(), prefix: TEST_PREFIX, lock_ms: 10_000, stalled_interval_ms: 500)?
+                    let events = run_until(worker, 1) { mut _job, _ =>
+                        let _ = runs.fetch_add(1, .SeqCst)
+                        .Ok(.Null)
+                    }
+                    worker.close()
+                    assert events.any({ event => event is .Error(.Redis(.Unsupported(_))) })
+                }
+                serve(move listener, Fake { upstream: server.port }, stop)
+                assert client.join() is .Ok(_)
+            }
+            let job = read_job(queue, "1")?
+            assert runs.load(.SeqCst) == 1 && job.is_completed()? && job.stalled_count == 0
+        } else {
+            assert !direct.cluster_nodes.is_empty() || !direct.root_certificates.is_empty()
+        }
+    }
+}

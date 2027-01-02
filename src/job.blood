@@ -105,7 +105,10 @@ priv fn job_from_hash(connection: Connection, keys: Keys, id: str, fields: Map<s
 
 priv fn fetch_job(connection: Connection, keys: Keys, id: str) -> Option<Job> needs { Redis } fails { Error } {
     let key = keys.job(id)
-    let fields = reply_hash(Redis.run(connection, key, [.Str("HGETALL"), text_arg(key)])?)
+    let reply = Redis.run(connection, key, [.Str("HGETALL"), text_arg(key)])?
+    // Only an empty list says that there is no such job.
+    if !(reply is .Array(_)) { fail unexpected_reply("a job's fields", reply) }
+    let fields = reply_hash(reply)
     if fields.is_empty() { return .None }
     .Some(job_from_hash(connection, keys, id, fields))
 }

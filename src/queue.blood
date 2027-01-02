@@ -159,15 +159,20 @@ pub fn Queue.jobs(queue: Queue, states: [JobState], range: Range = Range {}) -> 
     // Finds replacements for ids whose job is gone, in at most this many steps.
     let backfill: u64 = 5
     let args: Vec<redis.Arg> = [.Int(range.first), .Int(range.last), flag_arg(range.ascending), .Uint(backfill)]
-    append_texts(mut args, state_names(states))
+    let names = state_names(states)
+    append_texts(mut args, names)
     let jobs: Vec<Job> = []
     let seen: std.Set<str> = std.Set.new()
-    for group in reply_items(run_script(queue.connection, SCRIPT_GET_JOBS, [key_prefix(queue.keys)], args)?) {
-        let .Array(entries) = group else { continue }
+    let reply = run_script(queue.connection, SCRIPT_GET_JOBS, [key_prefix(queue.keys)], args)?
+    let groups = reply_items(reply.clone())
+    if groups.len() != names.len() { fail unexpected_reply("a list of jobs for each state", reply) }
+    for group in groups {
+        let .Array(entries) = group else { fail unexpected_reply("a list of jobs", group) }
         for entry in entries {
-            let .Array(parts) = entry else { continue }
-            if parts.len() < 2 { continue }
-            let id = reply_text(parts[0]) ?? ""
+            let parts = reply_items(entry.clone())
+            if parts.len() < 2 { fail unexpected_reply("a job's id and fields", entry) }
+            let id = reply_text(parts[0]) ?? fail unexpected_reply("a job's id", parts[0])
+            if !(parts[1] is .Array(_)) { fail unexpected_reply("a job's fields", parts[1]) }
             let fields = reply_hash(parts[1])
             if fields.is_empty() || seen.contains(id) { continue }
             jobs.push(job_from_hash(queue.connection, queue.keys, id, fields))
@@ -182,7 +187,9 @@ pub fn Queue.job_ids(queue: Queue, states: [JobState], range: Range = Range {}) 
     let names = state_names(states)
     let args: Vec<redis.Arg> = [.Int(range.first), .Int(range.last), flag_arg(range.ascending)]
     append_texts(mut args, names)
-    let groups = reply_items(run_script(queue.connection, SCRIPT_GET_RANGES, [key_prefix(queue.keys)], args)?)
+    let reply = run_script(queue.connection, SCRIPT_GET_RANGES, [key_prefix(queue.keys)], args)?
+    let groups = reply_items(reply.clone())
+    if groups.len() != names.len() { fail unexpected_reply("a list of ids for each state", reply) }
     let ids: Vec<str> = []
     let seen: std.Set<str> = std.Set.new()
     for i in 0..groups.len() {
@@ -203,8 +210,12 @@ pub fn Queue.job_ids(queue: Queue, states: [JobState], range: Range = Range {}) 
 /// included; see [[Queue.grouped_count]].
 pub fn Queue.counts(queue: Queue) -> JobCounts needs { Redis } fails { Error } {
     let args: Vec<redis.Arg> = [.Str(state.key()) for state in LISTED_STATES]
-    let reply = reply_items(run_script(queue.connection, SCRIPT_GET_COUNTS, [key_prefix(queue.keys)], args)?)
-    if reply.len() < 8 { return JobCounts {} }
+    let answer = run_script(queue.connection, SCRIPT_GET_COUNTS, [key_prefix(queue.keys)], args)?
+    let reply = reply_items(answer.clone())
+    // Zeros for a reply that cannot be read would say that the queue is empty.
+    if reply.len() != LISTED_STATES.len() || !reply.all({ count => count is .Int(_) }) {
+        fail unexpected_reply("a count for each state", answer)
+    }
     JobCounts {
         active: reply_u64(reply[0])
         completed: reply_u64(reply[1])

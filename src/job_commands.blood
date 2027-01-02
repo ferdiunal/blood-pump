@@ -30,9 +30,14 @@ priv fn check_reply(reply: redis.Value, id: str, state: str) fails { Error } {
 
 priv fn job_state(connection: Connection, keys: Keys, id: str) -> JobState needs { Redis } fails { Error } {
     let places = keys_of(keys, ["completed", "failed", "delayed", "active", "wait", "paused", "waiting-children", "prioritized"])
-    let state = JobState.parse(reply_text(run_script(connection, SCRIPT_GET_STATE, places, [text_arg(id)])?) ?? "")
-    if state is .Unknown && run_group_call(connection, keys, "holds", [text_arg(id)])? == .Int(1) { return .Waiting }
-    state
+    let reply = run_script(connection, SCRIPT_GET_STATE, places, [text_arg(id)])?
+    let text = reply_text(reply) ?? fail unexpected_reply("a job's state", reply)
+    let state = JobState.parse(text)
+    if !(state is .Unknown) { return state }
+    if text != "unknown" { fail unexpected_reply("a job's state", reply) }
+    let held = run_group_call(connection, keys, "holds", [text_arg(id)])?
+    if !(held is .Int(_)) { fail unexpected_reply("whether a group holds the job", held) }
+    if held == .Int(1) { .Waiting } else { .Unknown }
 }
 
 priv fn json_values(texts: Map<str, str>) -> Map<str, std.json.Value> {
