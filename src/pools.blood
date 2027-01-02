@@ -99,7 +99,10 @@ priv fn pool_open(pools: Pools, options: ConnectionOptions) -> Connection needs 
         if clustered {
             cluster_refresh(pools, connection)?
         } else {
-            let _ = pool_run(pools, connection, "", [.Str("PING")])?
+            // Anything else is not a Redis server. A client can even have
+            // connected to itself and then reads what it sent.
+            let answer = pool_run(pools, connection, "", [.Str("PING")])?
+            if !is_pong(answer) { fail .Redis(.Unsupported("PING was answered with ${answer.type_name()}, not with PONG")) }
         }
     }
     if ready is .Err(e) {
@@ -158,19 +161,26 @@ priv fn take_working(pools: Pools, connection: Connection, node: str) -> Option<
     match take_idle(pools, connection, node) {
         .Some(idle) => {
             let rested_ns = std.sys.Clock.now().saturating_sub(idle.used_ns)
-            if rested_ns < CHECK_AFTER_NS || (try idle.client.cmd([.Str("PING")])).is_ok() { return .Some(move idle) }
+            let is_working = rested_ns < CHECK_AFTER_NS || match try idle.client.cmd([.Str("PING")]) {
+                .Ok(answer) => is_pong(answer),
+                .Err(_) => false,
+            }
+            if is_working { return .Some(move idle) }
             // Losing one makes the others stale, so there is none left to try.
-            give_back(pools, connection, move idle)
+            give_back(pools, connection, move idle, true)
             .None
         }
         .None => .None,
     }
 }
 
+priv fn is_pong(reply: redis.Value) -> bool { reply_text(reply) == .Some("PONG") }
+
 /// Returns a connection for reuse, or closes it when it broke or its pool has
-/// been closed.
-priv fn give_back(pools: Pools, connection: Connection, move idle: IdleClient) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
-    let broken = idle.client.is_closed()
+/// been closed. `is_odd` says that it answered as no Redis server does, which
+/// counts as broken: it would be the next one used.
+priv fn give_back(pools: Pools, connection: Connection, move idle: IdleClient, is_odd: bool = false) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let broken = is_odd || idle.client.is_closed()
     let rejected: Option<IdleClient> = std.sync.Shared.with_mutex(pools.state) { mut state =>
         match pool_index(state, connection) {
             .Some(index) if !broken => {
@@ -255,9 +265,13 @@ priv fn prepare(mut client: redis.Client, name: str, scripts: [Script]) needs { 
         return
     }
     let missing: Vec<str> = []
-    if replies[0] is .Ok(.Array(known)) {
+    if replies[0] is .Ok(answer) {
+        let known: Vec<redis.Value> = reply_items(answer.clone())
+        if known.len() != scripts.len() {
+            fail .Unsupported("SCRIPT EXISTS of ${scripts.len()} scripts was answered with ${known.len()} items")
+        }
         for i in 0..scripts.len() {
-            if i >= known.len() || known[i] != .Int(1) { missing.push(scripts[i].source.clone()) }
+            if known[i] != .Int(1) { missing.push(scripts[i].source.clone()) }
         }
     }
     if missing.is_empty() { return }
@@ -314,7 +328,7 @@ priv fn with_client<T>(
     let idle = borrow_client(pools, connection, node)?
     let result = body(mut idle.client)
     idle.used_ns = std.sys.Clock.now()
-    give_back(pools, connection, move idle)
+    give_back(pools, connection, move idle, result is .Err(.Unsupported(_)))
     result
 }
 
@@ -504,7 +518,12 @@ priv fn pool_run_all(
                 pipeline.cmd([.Str("MULTI")])
                 for command in commands { pipeline.cmd(command) }
                 pipeline.cmd([.Str("EXEC")])
-                try client.exec_pipeline(move pipeline)
+                let replies = try client.exec_pipeline(move pipeline)
+                // Checked here, while the connection is at hand to be dropped.
+                if replies is .Ok(all) {
+                    if odd_transaction(all, commands.len()) is .Some(what) { return .Err(.Unsupported(what)) }
+                }
+                replies
             },
             { replies => first_error(replies) },
         )?
@@ -559,6 +578,19 @@ priv fn first_error(replies: [Result<redis.Value, redis.ServerError>]) -> Option
         if reply is .Err(e) { return .Some(e.clone()) }
     }
     .None
+}
+
+/// What is wrong with the reply to `EXEC`, which comes last and has one item
+/// for each of the `count` queued commands. Callers rely on that. Errors are
+/// left to [[transaction_replies]] and the redirects.
+priv fn odd_transaction(replies: [Result<redis.Value, redis.ServerError>], count: u64) -> Option<str> {
+    if first_error(replies) is .Some(_) || replies.is_empty() { return .None }
+    match replies[replies.len() - 1] {
+        .Ok(.Array(items)) if items.len() == count => .None,
+        .Ok(.Array(items)) => .Some("EXEC replied with ${items.len()} items to $count commands"),
+        .Ok(other) => .Some("EXEC replied with ${other.type_name()}"),
+        .Err(_) => .None,
+    }
 }
 
 /// Unpacks the reply to `EXEC` from those to `MULTI` and the queued commands.

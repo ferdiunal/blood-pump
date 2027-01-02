@@ -55,9 +55,10 @@ priv fn kept_jobs_json(removal: Removal) -> std.json.Value {
 }
 
 /// Reads `[job hash, id, rate limit, next delayed job]`.
-priv fn fetched_from(connection: Connection, keys: Keys, claim: Claim, reply: redis.Value) -> Fetched {
-    let .Array(parts) = reply else { return .Empty }
-    if parts.len() < 4 { return .Empty }
+priv fn fetched_from(connection: Connection, keys: Keys, claim: Claim, reply: redis.Value) -> Fetched fails { Error } {
+    // A reply that cannot be read does not say that there is no job.
+    let parts = reply_items(reply.clone())
+    if parts.len() < 4 { fail unexpected_reply("a job or why there is none", reply) }
     let fields = reply_hash(parts[0])
     if !fields.is_empty() {
         let job = job_from_hash(connection, keys, reply_text(parts[1]) ?? "", fields)
@@ -84,7 +85,7 @@ priv fn take_job(connection: Connection, keys: Keys, claim: Claim) -> Fetched ne
         let now = now_ms()
         let replies = run_scripts(connection, [next_call(keys, claim, "", Wanted {}, now), take_call(keys, claim, now)])?
         let admission = admission_from(slot_reply(replies[0])?)
-        match fetched_from(connection, keys, claim, slot_reply(replies[1])?) {
+        match fetched_from(connection, keys, claim, slot_reply(replies[1])?)? {
             .Job(job) => if may_run(job, admission.ids)? { return .Job(job) },
             .RateLimited(left_ms) => return .RateLimited(left_ms),
             .DelayedUntil(due_ms) => return hold_until(admission, due_ms),
@@ -111,13 +112,15 @@ priv fn take_batch(connection: Connection, keys: Keys, claim: Claim, wanted: Wan
     all_keys.append_move(take.keys.clone())
     let args: Vec<redis.Arg> = [take.args[2].clone()]
     args.append_move(next.args.clone())
-    let replies = reply_items(run_script(connection, SCRIPT_TAKE_BATCH, all_keys, args)?)
-    let admission = admission_from(if replies.is_empty() { .Null } else { replies[0].clone() })
+    let reply = run_script(connection, SCRIPT_TAKE_BATCH, all_keys, args)?
+    let replies = reply_items(reply.clone())
+    if replies.is_empty() { fail unexpected_reply("the jobs of a batch", reply) }
+    let admission = admission_from(replies[0].clone())
     let jobs: Vec<Job> = []
     let due_ms: u64 = 0
     let limited_ms: u64 = 0
     for i in 1..replies.len() {
-        let fetched = fetched_from(connection, keys, claim, replies[i])
+        let fetched = fetched_from(connection, keys, claim, replies[i])?
         match move fetched {
             .Job(job) => jobs.push(job),
             // Of no interest if there are jobs.
@@ -220,7 +223,9 @@ priv fn fetched_after(job: Job, reply: redis.Value, admitted: [str]) -> Fetched 
     if reply is .Int(code) {
         if code < 0 { fail finish_error(code, job.id) }
     }
-    let fetched = fetched_from(job.connection, job.keys, job.claim, reply)
+    // What the script says when it has no next job to give.
+    if reply == .Int(0) { return .Empty }
+    let fetched = fetched_from(job.connection, job.keys, job.claim, reply)?
     if fetched is .Job(next) {
         // A failure here concerns the next job, not this one.
         if !((try may_run(next, admitted)) is .Ok(true)) { return .Empty }
@@ -300,6 +305,8 @@ priv fn delay_job(job: Job, delay_ms: u64, count_attempt: bool, fields: redis.Ar
         packed_json(claim_json(job.claim).finish()),
     ])?
     check_reply(reply, job.id, "active")?
+    // It answers 0 once the job is delayed, as no next one is asked for.
+    if reply != .Int(0) { fail unexpected_reply("a delayed job", reply) }
 }
 
 /// Ends a job taken with [[Worker.next_job]] as completed.

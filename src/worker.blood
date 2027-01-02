@@ -313,7 +313,9 @@ priv fn drive(worker: Worker, failures: u64) -> u64 needs { Redis, std.tasks.Tas
 /// Remembers a claim whose jobs may have been taken although asking for them
 /// failed.
 priv fn doubt(worker: Worker, claim: Claim, error: Error) {
-    if !is_passing(error) { return }
+    // A reply that cannot be read leaves open what the script did, too.
+    let is_unread = error is .Redis(.Unsupported(_)) | .Redis(.TypeMismatch { .. })
+    if !is_unread && !is_passing(error) { return }
     worker.doubts.with { mut doubts => doubts.push(claim.clone()) }
 }
 
@@ -423,6 +425,8 @@ priv fn pop_marker(worker: Worker, timeout_ms: u64) -> redis.Value needs { Redis
         // Redis takes zero, or what it rounds to that, as for ever.
         let step = std.num.max(std.num.min(left, worker.blocking.step_ms), 2)
         let reply = wait_for_reply(worker.blocking, marker, [.Str("BZPOPMIN"), text_arg(marker), .Float(step.to_f64() / 1000.0)], step)?
+        // Anything else would not have waited, and neither would the next one.
+        if !(reply is .Null | .Array(_)) { fail unexpected_reply("a marker", reply) }
         if step >= left || !(reply is .Null) || std.tasks.scope_cancelled() { return reply }
         left -= step
     }
